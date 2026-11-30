@@ -7,7 +7,7 @@ import { countResumeSections } from "../shared/sectionLimit";
 import { exportLimitFor, exportPlanOf, getExportSettings, startOfUtcMonth } from "../lib/exportSettings";
 import { profileSteps, resumeReadiness, starterTexts, startOfNextUtcMonth } from "../lib/dashboardSummary";
 import { storedResumeContent, storedResumeDesign } from "../lib/resumeContent";
-import { planSaveError } from "../lib/planAccess";
+import { planSaveDenied } from "../lib/planGate";
 
 /** Resumes an account may keep: Free = admin setting (0 = unlimited), Pro and admins = unlimited. */
 export async function resumeLimitFor(role: string | null | undefined, billingPlan: string | null | undefined): Promise<number> {
@@ -182,7 +182,7 @@ export async function userDashboardRoutes(app: FastifyInstance) {
     if (!source) return reply.code(404).send({ error: "Not found" });
     const limited = await resumeLimitError(request.user);
     if (limited) return reply.code(402).send({ error: limited });
-    const denied = planSaveError(request.user.role, { sections: [] }, { templateId: source.templateId, content: source.content });
+    const denied = await planSaveDenied(request.user, { sections: [] }, { templateId: source.templateId, content: source.content });
     if (denied) return reply.code(402).send({ error: denied });
     const row = await prisma.resume.create({
       data: {

@@ -109,6 +109,8 @@ export function generateTemplates(): TemplateMeta[] {
   if (hp) {
     hp.id = "tmpl-devops-high-performer";
     hp.name = "DevOps High Performer";
+    // BUG-1516: this is the starter template of "New resume" / "Blank resume", so it is always Free.
+    hp.isPremium = false;
   }
 
   // Emerald Numbered: appended after the generated list so existing template ids never shift.

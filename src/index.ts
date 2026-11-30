@@ -94,7 +94,8 @@ async function main() {
     allowedHeaders: ["Content-Type", "Authorization"],
   });
 
-  await app.register(jwt, { secret: env.jwtSecret });
+  // BUG-1502: @fastify/jwt 10 (fast-jwt 6.3.4+); only HS256 is ever signed or accepted (no alg confusion / "none").
+  await app.register(jwt, { secret: env.jwtSecret, sign: { algorithm: "HS256" }, verify: { algorithms: ["HS256"] } });
   await app.register(multipart, {
     limits: { fileSize: 25 * 1024 * 1024, files: 3 },
   });

@@ -341,6 +341,10 @@ All **24 PDF tools are live**. 19 run in the user's browser (the API never recei
 - Defaults: browser tools Free 25 MB · 10 tasks/hour, Pro 100 MB · 200/hour; server tools Free 10 MB · 3/hour, Pro 50 MB · 30/hour. Files per task: Merge 10/50, JPG to PDF and Scan 20/100, Compare 2, other multi-file tools 5/20. `perHour: 0` = unlimited. Admins are never limited (server tools: 100 MB, nginx allows 110 MB).
 - Migration `20261130160000_pdf_tools` adds the `PdfToolEvent` table only (additive). Run `npx prisma migrate deploy` after pulling.
 
+### Dependency security (QA run 14, BUG-1502)
+
+`npm audit --omit=dev` = 0 vulnerabilities: `@fastify/jwt` 10.2.9 (fast-jwt 6.3.4+; the API signs and accepts **HS256 only**), `fastify` 5.12.8, `zod` 4.6.7, `puppeteer` 25.19.0 (uses the system Chrome via `PUPPETEER_EXECUTABLE_PATH` / `CHROME_PATH`; install with `PUPPETEER_SKIP_DOWNLOAD=true`). `prisma` stays on 6.19.3: its advisory is in the CLI config loader (`effect`, `deepmerge-ts`), fixed through `overrides` instead of the Prisma 7 major. After pulling run `PUPPETEER_SKIP_DOWNLOAD=true npm ci && npx prisma generate && npm run build`.
+
 ### Server tools: packages and sandbox (`src/lib/pdfServer.ts`)
 
 - **Packages (host):** `sudo apt-get install -y --no-install-recommends qpdf libreoffice-core libreoffice-writer libreoffice-calc fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea`. The Docker image installs the same list.

@@ -74,8 +74,12 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       by: ["tool"],
       where: { userId, createdAt: { gte: new Date(Date.now() - HOUR) } },
       _count: { _all: true },
+      _min: { createdAt: true },
     });
     const usedBy = new Map(used.map((u) => [u.tool, u._count._all]));
+    // BUG-1519: seconds until the oldest task of the hour drops out (the popup shows the wait time).
+    const now = Date.now();
+    const resetBy = new Map(used.map((u) => [u.tool, u._min.createdAt ? Math.max(1, Math.ceil((u._min.createdAt.getTime() + HOUR - now) / 1000)) : 0]));
     return {
       plan,
       tools: Object.fromEntries(
@@ -93,6 +97,8 @@ export async function pdfToolRoutes(app: FastifyInstance) {
               maxFiles: plan === "admin" ? (t.multi ? 500 : 1) : lim.maxFiles,
               perHour: plan === "admin" ? 0 : lim.perHour,
               usedThisHour: usedBy.get(t.id) ?? 0,
+              resetInSec: resetBy.get(t.id) ?? 0,
+              kind: t.kind,
               pro: { maxMb: st.pro.maxMb, maxFiles: st.pro.maxFiles, perHour: st.pro.perHour },
             },
           ];

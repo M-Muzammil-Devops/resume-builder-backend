@@ -18,9 +18,11 @@ function sectionsOf(content: unknown): Section[] {
 export function planSaveError(
   role: string | undefined,
   existingContent: unknown,
-  next: { templateId?: string; content?: unknown }
+  next: { templateId?: string; content?: unknown },
+  billingPlan?: string | null
 ): string | null {
-  if (role === "admin") return null;
+  // Admins and Pro accounts (role "pro" or billing plan PRO) may use every template and section.
+  if (role === "admin" || role === "pro" || billingPlan === "PRO") return null;
   if (next.templateId && isPremiumTemplate(next.templateId)) {
     return "This template is on the Pro plan.";
   }

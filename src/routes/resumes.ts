@@ -5,7 +5,7 @@ import { prisma } from "../prisma";
 import { coverLetterAi } from "../ai/gemini";
 import { generateAndSaveLetter } from "../lib/coverLetterService";
 import { stableJson } from "../lib/coverLetterGen";
-import { planSaveError } from "../lib/planAccess";
+import { planSaveDenied } from "../lib/planGate";
 import { resumeLimitError } from "./userDashboard";
 import { redactPublicContent } from "../lib/publicResume";
 import { publicError } from "../lib/httpErrors";
@@ -94,7 +94,7 @@ export async function resumeRoutes(app: FastifyInstance) {
         templateId: z.string().min(1).max(100),
         layoutKey: z.string().min(1).max(100),
         content: z.object({ sections: z.array(z.unknown()) }).passthrough(),
-        design: z.record(z.unknown()).optional(),
+        design: z.record(z.string(), z.unknown()).optional(),
       })
       .safeParse(request.body);
     // BUG-1103: a bad body is a 400 with a short message, never a raw Prisma/Zod dump.
@@ -107,7 +107,7 @@ export async function resumeRoutes(app: FastifyInstance) {
     // Free plan: the "Resumes a Free account can keep" admin setting; Pro and admins are unlimited.
     const limited = await resumeLimitError(request.user);
     if (limited) return reply.code(402).send({ error: limited });
-    const denied = planSaveError(request.user.role, { sections: [] }, body.data);
+    const denied = await planSaveDenied(request.user, { sections: [] }, body.data);
     if (denied) return reply.code(402).send({ error: denied });
 
     const row = await prisma.resume.create({
@@ -146,7 +146,7 @@ export async function resumeRoutes(app: FastifyInstance) {
       where: { id, userId: request.user.userId },
     });
     if (!existing) return reply.code(404).send({ error: "Not found" });
-    const denied = planSaveError(request.user.role, existing.content, body);
+    const denied = await planSaveDenied(request.user, existing.content, body);
     if (denied) return reply.code(402).send({ error: denied });
 
     const row = await prisma.resume.update({
