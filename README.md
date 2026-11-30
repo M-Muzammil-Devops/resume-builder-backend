@@ -387,6 +387,11 @@ echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-rb-swap.conf && sudo sysctl 
 - **nginx upload buffering (BUG-1626):** the server-wide `client_max_body_size` is 2 MB (the API's JSON limit is 1 MiB). Only the upload locations (`/rb-api/audio/` 110 MB, `/rb-api/pdf-tools/run/` and `/rb-api/pdf-tools/sign/` 101 MB, `/rb-api/admin/` 80 MB) accept large bodies, and they stream them to the API (`proxy_request_buffering off`), so an unauthenticated upload gets the API's 401 without nginx storing it first. On an existing host apply the same change by hand (back up the site file, `nginx -t`, reload).
 - **Validation messages (BUG-1630):** `src/lib/zodMessages.ts` sets a global zod error map, so default messages stay short ("Required", "Must be at least 8 characters", "Enter a valid email"); custom messages are unchanged and values are never echoed (`src/lib/zodMessages.test.ts`).
 
+## Fix batch R17 (QA run 17)
+
+- **Version endpoint:** `GET /version` (nginx: `/rb-api/version`, public, `no-store`) returns `{ be: { sha, builtAt, dirty, startedAt }, fe: { sha, builtAt } | null }`. `npm run build` writes `dist/version.json` (`scripts/write-version.mjs`, git SHA or `GIT_SHA`); the frontend part is read from the frontend's `/version.json` on the same host (`FRONTEND_VERSION_URL`, default `http://127.0.0.1:$FRONTEND_PORT/version.json`, cached 30 s). Only SHAs and times are returned. For the frontend image set `FE_GIT_SHA=$(git -C <frontend> rev-parse HEAD)` when running compose (`deploy.sh` does it).
+- **nginx 404 caching (BUG-1720):** the long `Cache-Control` of the static locations is chosen by `map $status` (`$rb_cc_static` / `$rb_cc_immutable`): only 200 / 204 / 206 / 304 are cached, errors get `no-store`. Existing hosts: run the same change by hand (back up, `nginx -t`, reload).
+
 ## Users & Activity, cookie consent, PDF & template control (admin)
 
 **Migration:** `prisma/migrations/20261124020000_activity_consent_pdf_control` adds the `LoginEvent`

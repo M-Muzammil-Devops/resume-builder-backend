@@ -33,6 +33,7 @@ import { startJobSweeper } from "./lib/pdfServer";
 import { audioRoutes } from "./routes/audio";
 import { contactRoutes } from "./routes/contact";
 import { adminV2Routes } from "./routes/adminV2";
+import { versionRoutes } from "./routes/version";
 import { countRequest, startRequestStats, stopRequestStats } from "./lib/requestStats";
 import { AudioService } from "./lib/audio/service";
 import { loadAudioConfig } from "./lib/audio/config";
@@ -152,6 +153,8 @@ async function main() {
   });
 
   app.get("/health", async () => ({ ok: true }));
+  // QA SHA gate: deployed backend + frontend build SHAs (no secrets).
+  await app.register(versionRoutes);
 
   await app.register(authRoutes);
   // SSO (Google / Facebook) + email magic code. Buttons show per GET /auth/providers.

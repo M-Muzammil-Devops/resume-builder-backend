@@ -193,6 +193,8 @@ port_in_use()   { ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .; }
 # ---------- docker / compose wrappers ----------
 DOCKER=(docker)
 compose() {
+  # /version.json in the frontend image carries the frontend git SHA (QA SHA gate)
+  FE_GIT_SHA="${FE_GIT_SHA:-$(git -C "$FRONTEND_DIR" rev-parse HEAD 2>/dev/null || true)}" \
   "${DOCKER[@]}" compose --project-name "$PROJECT_NAME" --project-directory "$DEPLOY_DIR" \
     --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
 }
