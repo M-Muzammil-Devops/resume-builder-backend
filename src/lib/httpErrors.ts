@@ -1,5 +1,6 @@
 import type { FastifyError, FastifyInstance } from "fastify";
 import { ZodError } from "zod";
+import "./zodMessages"; // BUG-1630: friendly default issue copy (global)
 
 type PrismaLike = { code?: unknown; name?: unknown; clientVersion?: unknown };
 

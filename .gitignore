@@ -48,3 +48,9 @@ data/
 ADMIN_PASSWORD*.txt
 data/geoip/
 .next/
+
+# BUG-1665: self-signed signing keys (kept in PDF_SIGN_DIR outside the repo; never commit)
+.rb-sign/
+rb-sign/
+*.key.pem
+*.p12

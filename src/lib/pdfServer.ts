@@ -38,6 +38,15 @@ export const pdfServerCfg = {
   /** Job folders older than this are removed by the sweeper. */
   sweepAgeMs: Number(process.env.PDF_SWEEP_AGE_MS) || 10 * 60_000,
   qpdfTimeoutMs: Number(process.env.PDF_QPDF_TIMEOUT_MS) || 60_000,
+  /**
+   * BUG-1624: qpdf runs under prlimit (no root, no systemd change): address space, size of any file
+   * it writes, CPU seconds and open files are capped, so a decompression bomb dies instead of
+   * filling RAM or disk. Empty PDF_PRLIMIT_BIN = no caps (local development without util-linux).
+   */
+  prlimit: process.env.PDF_PRLIMIT_BIN ?? "/usr/bin/prlimit",
+  qpdfMemMb: Number(process.env.PDF_QPDF_MEM_MB) || 768,
+  /** Largest result any server tool may return (also the qpdf file-size cap). */
+  outMaxMb: Number(process.env.PDF_SERVER_OUT_MAX_MB) || 200,
   maxQueue: Number(process.env.PDF_SERVER_MAX_QUEUE) || 6,
 };
 
@@ -159,7 +168,7 @@ export function startJobSweeper(logger?: Log, everyMs = 5 * 60_000): () => void 
   };
 }
 
-function run(cmd: string, args: string[], timeoutMs: number, cwd?: string): Promise<{ code: number | null; out: string }> {
+function run(cmd: string, args: string[], timeoutMs: number, cwd?: string): Promise<{ code: number | null; out: string; signal?: NodeJS.Signals | null }> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", HOME: cwd || os.tmpdir() } });
     let out = "";
@@ -173,9 +182,9 @@ function run(cmd: string, args: string[], timeoutMs: number, cwd?: string): Prom
       clearTimeout(t);
       reject(e);
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimeout(t);
-      resolve({ code, out });
+      resolve({ code, out, signal });
     });
   });
 }
@@ -184,7 +193,10 @@ async function writePrivate(file: string, text: string) {
   await fs.writeFile(file, text, { mode: 0o600 });
 }
 
-const PDF_MAGIC = (b: Buffer) => b.subarray(0, 1024).includes(Buffer.from("%PDF-"));
+/** BUG-1628: "%PDF-" at the start (a UTF-8 BOM or whitespace before it is fine). */
+export const PDF_MAGIC = (b: Buffer) => /^(?:\xef\xbb\xbf)?[\s\0]{0,64}%PDF-/.test(b.subarray(0, 80).toString("latin1"));
+/** Repair also accepts a header further in (junk before it is one of the things it fixes). */
+const PDF_MAGIC_REPAIR = (b: Buffer) => b.subarray(0, 1024).includes(Buffer.from("%PDF-"));
 
 export async function sniff(file: string): Promise<Buffer> {
   const fh = await fs.open(file, "r");
@@ -199,15 +211,44 @@ export async function sniff(file: string): Promise<Buffer> {
 
 // ---------------------------------------------------------------- qpdf
 
+/** BUG-1624: prlimit arguments for one qpdf run (exported for tests). */
+export function qpdfLimits(): string[] {
+  const c = pdfServerCfg;
+  return [
+    `--as=${c.qpdfMemMb * 1024 * 1024}`,
+    `--fsize=${c.outMaxMb * 1024 * 1024}`,
+    `--cpu=${Math.ceil(c.qpdfTimeoutMs / 1000)}`,
+    "--nofile=64",
+    "--core=0",
+  ];
+}
+
+const TOO_BIG = () => new PdfServerError(422, "PDF_TOO_COMPLEX", "This PDF grows too large when it is processed, so the server stopped. Try a smaller or simpler file.");
+
 async function qpdf(dir: string, args: string[]): Promise<{ code: number | null; out: string }> {
-  return qpdfLane.run(() => run(pdfServerCfg.qpdf, args, pdfServerCfg.qpdfTimeoutMs, dir));
+  const c = pdfServerCfg;
+  const limited = !!c.prlimit && existsSync(c.prlimit);
+  const r = await qpdfLane.run(() => (limited ? run(c.prlimit, [...qpdfLimits(), "--", c.qpdf, ...args], c.qpdfTimeoutMs, dir) : run(c.qpdf, args, c.qpdfTimeoutMs, dir)));
+  // SIGXFSZ: output over the size cap; SIGXCPU / SIGKILL: CPU cap or timeout; bad_alloc: memory cap
+  if (r.signal === "SIGXFSZ" || r.signal === "SIGXCPU" || r.signal === "SIGKILL" || /bad_alloc|out of memory|File too large/i.test(r.out)) {
+    await fs.rm(path.join(dir, "out.pdf"), { force: true });
+    throw TOO_BIG();
+  }
+  return r;
+}
+
+/** BUG-1624: refuse a result over the output cap (checked before anything reads it). */
+export async function checkOutput(file: string): Promise<number> {
+  const { size } = await fs.stat(file);
+  if (size > pdfServerCfg.outMaxMb * 1024 * 1024) throw TOO_BIG();
+  return size;
 }
 
 const okQpdf = (code: number | null) => code === 0 || code === 3; // 3 = success with warnings
 
 export async function repairPdf(dir: string, input: string): Promise<string> {
   const head = await sniff(input);
-  if (!PDF_MAGIC(head)) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF, so it cannot be repaired.");
+  if (!PDF_MAGIC_REPAIR(head)) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF, so it cannot be repaired.");
   const out = path.join(dir, "out.pdf");
   let r = await qpdf(dir, ["--warning-exit-0", "--object-streams=generate", "--", input, out]);
   if (!okQpdf(r.code) && /password|encrypt/i.test(r.out)) throw new PdfServerError(422, "ENCRYPTED", "This PDF is password-protected. Unlock it first, then repair it.");
@@ -219,7 +260,9 @@ export async function repairPdf(dir: string, input: string): Promise<string> {
   return out;
 }
 
-export type ProtectOptions = { password: string; ownerPassword?: string; allowPrint: boolean; allowCopy: boolean; allowEdit: boolean };
+/** BUG-1681: comments / forms / assembly can be allowed separately from other edits (default: follow allowEdit). */
+export type ProtectOptions = { password: string; ownerPassword?: string; allowPrint: boolean; allowCopy: boolean; allowEdit: boolean; allowComments?: boolean; allowForms?: boolean; allowAssemble?: boolean };
+export const PDF_PASSWORD_MAX = 128;
 
 export async function protectPdf(dir: string, input: string, o: ProtectOptions): Promise<string> {
   if (!PDF_MAGIC(await sniff(input))) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF.");
@@ -232,7 +275,10 @@ export async function protectPdf(dir: string, input: string, o: ProtectOptions):
     "--bits=256",
     `--print=${o.allowPrint ? "full" : "none"}`,
     `--extract=${o.allowCopy ? "y" : "n"}`,
-    `--modify=${o.allowEdit ? "all" : "none"}`,
+    `--modify-other=${o.allowEdit ? "y" : "n"}`,
+    `--annotate=${(o.allowComments ?? o.allowEdit) ? "y" : "n"}`,
+    `--form=${(o.allowForms ?? o.allowEdit) ? "y" : "n"}`,
+    `--assemble=${(o.allowAssemble ?? o.allowEdit) ? "y" : "n"}`,
     "--",
     input,
     out,
@@ -308,3 +354,4 @@ export async function officeToPdf(dir: string, input: string): Promise<string> {
 export function busyLanes() {
   return { office: officeLane.size, qpdf: qpdfLane.size };
 }
+export const qpdfForTest = qpdf;

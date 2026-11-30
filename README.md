@@ -369,6 +369,24 @@ echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-rb-swap.conf && sudo sysctl 
 
 - **Docker / local dev:** set `PDF_OFFICE_WRAPPER=` (empty) to call `soffice` directly (the container, non-root, is the sandbox; give it a memory limit). `PDF_QPDF_BIN`, `PDF_SOFFICE_BIN`, `PDF_OFFICE_TIMEOUT_MS` override the defaults. If a binary is missing the tool answers `503 PDF_TOOL_UNAVAILABLE` instead of failing.
 
+### Digital signatures (BUG-1665)
+
+- `POST /pdf-tools/sign/digital` (multipart `file`, optional `reason`; Sign tool's size limit; 10 requests / min) returns the PDF signed with **PAdES** (`ETSI.CAdES.detached`, SHA-256) using the user's own **self-signed** certificate. It does not count another task (the Sign task already did). `GET /pdf-tools/sign/certificate` returns only the public certificate (PEM, subject, SHA-256 fingerprint).
+- **Keys:** one RSA-2048 key + certificate per user (CN = the user's name, O = "ResumeBuilder self-signed", OU = "Not issued by a certificate authority", 3 years), made on first use (`src/lib/pdfSign.ts`). They live **outside the repo** in `PDF_SIGN_DIR` (default `/var/lib/rb-sign`): folder `0700`, files `<user id>.key.pem` / `.cert.pem` `0600`, written atomically. Keys are owner-scoped (only that user's requests use them), never logged, returned or committed (`.gitignore` has `*.key.pem`, `*.p12`, `rb-sign/`). The PKCS#12 used for signing exists only in memory with a random passphrase. Signed files are not stored.
+- **Host setup (once):** `sudo install -d -o ubuntu -g ubuntu -m 0700 /var/lib/rb-sign` (if the service unit has `ProtectSystem=strict`, add it to `ReadWritePaths=`). Back the folder up with the database if users should keep their certificates; losing it only means new certificates are made.
+- Readers show the signature as **valid** (the file was not changed) and the signer as **not trusted** (self-signed). It is not a qualified electronic signature.
+
+### Other Batch 2 changes
+
+- **Failed browser tasks (BUG-1646):** the usage POST returns `taskId`; `POST /pdf-tools/usage/:id/failed` marks the user's own event (≤ 10 min old) as `<tool>:failed`, at most 5 per hour; failed events do not count towards the hourly limit.
+- **Protect (BUG-1681 / 1627):** `allowComments`, `allowForms`, `allowAssemble` (qpdf `--annotate` / `--form` / `--assemble`, other edits `--modify-other`), optional owner password (≥ 4 characters, different from the open password); passwords over 128 characters are refused (`400 BAD_PASSWORD`).
+- **`%PDF-` at the start (BUG-1628):** server tools need the header at offset 0 (BOM / whitespace allowed); Repair still accepts it within the first 1 KB.
+- **qpdf limits (BUG-1624):** qpdf runs under `prlimit` (no root): address space `PDF_QPDF_MEM_MB` (768), any file it writes `PDF_SERVER_OUT_MAX_MB` (200), CPU seconds = the timeout, 64 open files, no core dumps. Hitting a limit gives `422 PDF_TOO_COMPLEX` and the partial output is deleted. Every result is size-checked and **streamed** (not read into memory). `PDF_PRLIMIT_BIN=` (empty) turns the limits off for local development.
+- **Rate limits per route:** the per-minute request limits are counted separately for usage (60), refunds (60), digital signing (10), certificate (60) and server runs (20), so busy tasks never block a refund or a signature.
+- **Catalog:** 24 tools. Admin → website pages now lists the tool pages from the catalog (`src/lib/sitePages.ts`; the old hand-written list still had removed tools).
+- **nginx upload buffering (BUG-1626):** the server-wide `client_max_body_size` is 2 MB (the API's JSON limit is 1 MiB). Only the upload locations (`/rb-api/audio/` 110 MB, `/rb-api/pdf-tools/run/` and `/rb-api/pdf-tools/sign/` 101 MB, `/rb-api/admin/` 80 MB) accept large bodies, and they stream them to the API (`proxy_request_buffering off`), so an unauthenticated upload gets the API's 401 without nginx storing it first. On an existing host apply the same change by hand (back up the site file, `nginx -t`, reload).
+- **Validation messages (BUG-1630):** `src/lib/zodMessages.ts` sets a global zod error map, so default messages stay short ("Required", "Must be at least 8 characters", "Enter a valid email"); custom messages are unchanged and values are never echoed (`src/lib/zodMessages.test.ts`).
+
 ## Users & Activity, cookie consent, PDF & template control (admin)
 
 **Migration:** `prisma/migrations/20261124020000_activity_consent_pdf_control` adds the `LoginEvent`

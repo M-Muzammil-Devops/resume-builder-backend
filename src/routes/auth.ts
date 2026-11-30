@@ -24,6 +24,7 @@ import { PASSWORD_HINT, passwordError } from "../lib/passwordPolicy";
 import { resolvePublicAppUrl } from "../lib/publicUrl";
 import { joinUrl } from "../lib/urls";
 import { hasAdminAccess } from "../lib/adminAuth";
+import "../lib/zodMessages"; // BUG-1630
 
 const locationFields = {
   location: z.string().max(120).optional(),

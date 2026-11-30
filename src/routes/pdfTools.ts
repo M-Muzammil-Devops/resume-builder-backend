@@ -9,18 +9,21 @@ import { adminGuard } from "../lib/adminAuth";
 import { auditAdmin } from "../lib/adminAudit";
 import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
-import { OFFICE_EXT, PdfServerError, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
+import { OFFICE_EXT, PDF_PASSWORD_MAX, PdfServerError, checkOutput, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
+import { PdfSignError, signPdfDigital, userCertificate } from "../lib/pdfSign";
 import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, PDF_TOOL_FEATURES, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
 
 const HOUR = 3_600_000;
 
 /** Small in-memory guard so a script cannot hammer the usage endpoint (one process on the box). */
 const hits = new Map<string, number[]>();
-function tooFast(userId: string, perMinute = 60): boolean {
+/** Per user and per route (one busy route must not block another, e.g. a refund or digital signing). */
+function tooFast(userId: string, perMinute = 60, route = "usage"): boolean {
   const now = Date.now();
-  const list = (hits.get(userId) ?? []).filter((t) => now - t < 60_000);
+  const key = `${route}:${userId}`;
+  const list = (hits.get(key) ?? []).filter((t) => now - t < 60_000);
   list.push(now);
-  hits.set(userId, list);
+  hits.set(key, list);
   if (hits.size > 5000) for (const [k, v] of hits) if (!v.some((t) => now - t < 60_000)) hits.delete(k);
   return list.length > perMinute;
 }
@@ -71,6 +74,9 @@ async function reserveTask(userId: string, tool: string, since: Date, check: (us
     return { check: c, used, eventId: ev.id as string | null };
   });
 }
+
+const FAILED = ":failed";
+const FAILED_PER_HOUR = 5;
 
 const usageSchema = z.object({
   tool: z.string().min(1).max(40),
@@ -128,7 +134,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
 
   app.post("/pdf-tools/usage", { preHandler: [app.authenticate] }, async (request, reply) => {
     const userId = request.user.userId;
-    if (tooFast(userId)) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
+    if (tooFast(userId, 60, "usage")) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
     const parsed = usageSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid PDF task" });
     const { tool, files, feature } = parsed.data;
@@ -142,7 +148,70 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     const usedThisHour = r.used;
     const st = settings.tools[tool];
     const perHour = plan === "admin" ? 0 : (plan === "pro" ? st.pro : st.free).perHour;
-    return { ok: true, usedThisHour: usedThisHour + 1, perHour, remaining: perHour ? Math.max(0, perHour - usedThisHour - 1) : null };
+    return { ok: true, taskId: r.eventId, usedThisHour: usedThisHour + 1, perHour, remaining: perHour ? Math.max(0, perHour - usedThisHour - 1) : null };
+  });
+
+  /**
+   * BUG-1646: a browser task that failed (bad input, the worker threw) gives its hourly slot back.
+   * The event is kept as "<tool>:failed" (so it no longer counts for the tool). Only the owner's own
+   * task, within 10 minutes, and at most FAILED_PER_HOUR per user per hour, so it cannot be used to
+   * run tasks without limits.
+   */
+  app.post<{ Params: { id: string } }>("/pdf-tools/usage/:id/failed", { preHandler: [app.authenticate] }, async (request, reply) => {
+    const userId = request.user.userId;
+    if (tooFast(userId, 60, "refund")) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
+    const id = String(request.params.id || "").slice(0, 64);
+    const ev = await prisma.pdfToolEvent.findFirst({ where: { id, userId }, select: { id: true, tool: true, createdAt: true } });
+    if (!ev || ev.tool.endsWith(FAILED)) return reply.code(404).send({ error: "Task not found.", code: "PDF_TASK_UNKNOWN" });
+    if (Date.now() - ev.createdAt.getTime() > 10 * 60_000) return reply.code(409).send({ error: "This task can no longer be given back.", code: "PDF_TASK_OLD" });
+    const failed = await prisma.pdfToolEvent.count({ where: { userId, tool: { endsWith: FAILED }, createdAt: { gte: new Date(Date.now() - HOUR) } } });
+    if (failed >= FAILED_PER_HOUR) return reply.code(429).send({ error: "Too many failed tasks this hour; this one still counts.", code: "PDF_TASK_REFUND_LIMIT" });
+    await prisma.pdfToolEvent.update({ where: { id: ev.id }, data: { tool: `${ev.tool}${FAILED}`.slice(0, 64) } });
+    return { ok: true };
+  });
+
+  /**
+   * BUG-1665: certificate-based signature (self-signed, PAdES) for a PDF the user just signed in
+   * Sign PDF. Runs on the server with the caller's OWN key only; the visual signing in the browser
+   * already counted the Sign task, so this does not count again (it is rate-limited instead).
+   * The upload is kept in memory only (Sign PDF's size limit) and never stored.
+   */
+  app.post("/pdf-tools/sign/digital", { preHandler: [app.authenticate] }, async (request, reply) => {
+    const userId = request.user.userId;
+    if (tooFast(userId, 10, "sign")) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
+    if (!request.isMultipart()) return reply.code(400).send({ error: "Upload a file.", code: "NO_FILE" });
+    const [settings, plan, user] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role), prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true } })]);
+    if (!user) return reply.code(401).send({ error: "Sign in again.", code: "UNAUTHORIZED" });
+    const st = settings.tools.sign;
+    if (!st?.enabled && plan !== "admin") return reply.code(403).send({ error: "Sign PDF is switched off right now.", code: "PDF_TOOL_DISABLED" });
+    const maxMb = plan === "admin" ? 100 : (plan === "pro" ? st.pro : st.free).maxMb;
+    let pdf: Buffer | null = null;
+    const fields: Record<string, string> = {};
+    for await (const part of request.parts({ limits: { fileSize: maxMb * 1024 * 1024 + 1, files: 1, fields: 4, fieldSize: 200 } })) {
+      if (part.type === "file") {
+        pdf = await part.toBuffer().catch(() => null);
+        if (!pdf || part.file.truncated) return reply.code(413).send({ error: `The file is larger than ${maxMb} MB.`, code: "PDF_LIMIT", reason: "file_size" });
+      } else fields[part.fieldname] = String(part.value ?? "").slice(0, 200);
+    }
+    if (!pdf?.length) return reply.code(400).send({ error: "Choose a file to upload.", code: "NO_FILE" });
+    try {
+      const out = await signPdfDigital(userId, { name: user.name || user.email, email: user.email }, pdf, { reason: fields.reason, location: fields.location });
+      return reply.header("Content-Type", "application/pdf").header("Cache-Control", "no-store").send(out);
+    } catch (err) {
+      if (err instanceof PdfSignError) return reply.code(err.status).send({ error: err.message, code: err.code });
+      request.log.error({ err: String(err).slice(0, 200) }, "digital sign failed");
+      return reply.code(500).send({ error: "The PDF could not be signed. Try again.", code: "SIGN_FAILED" });
+    }
+  });
+
+  /** BUG-1665: the caller's PUBLIC self-signed certificate (to check the fingerprint or trust it). Never the key. */
+  app.get("/pdf-tools/sign/certificate", { preHandler: [app.authenticate] }, async (request, reply) => {
+    const userId = request.user.userId;
+    if (tooFast(userId, 60, "cert")) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true } });
+    if (!user) return reply.code(401).send({ error: "Sign in again.", code: "UNAUTHORIZED" });
+    const c = await userCertificate(userId, { name: user.name || user.email, email: user.email });
+    return reply.header("Cache-Control", "no-store").send(c);
   });
 
   /**
@@ -153,7 +222,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
   app.post<{ Params: { tool: string } }>("/pdf-tools/run/:tool", { preHandler: [app.authenticate] }, async (request, reply) => {
     const userId = request.user.userId;
     const tool = request.params.tool;
-    if (tooFast(userId, 20)) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
+    if (tooFast(userId, 20, "run")) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
     const def = PDF_TOOL_DEFS.find((t) => t.id === tool);
     if (!def || def.kind !== "server") return reply.code(404).send({ error: "Unknown PDF tool.", code: "PDF_TOOL_UNKNOWN" });
     if (!request.isMultipart()) return reply.code(400).send({ error: "Upload a file.", code: "NO_FILE" });
@@ -197,7 +266,8 @@ export async function pdfToolRoutes(app: FastifyInstance) {
           await pipeline(part.file, createWriteStream(input, { mode: 0o600 }));
           truncated = part.file.truncated;
         } else {
-          fields[part.fieldname] = String(part.value ?? "").slice(0, 200);
+          // BUG-1627: keep enough to notice an over-long password instead of cutting it silently
+          fields[part.fieldname] = String(part.value ?? "").slice(0, 1024);
         }
       }
       if (!input) throw new PdfServerError(400, "NO_FILE", "Choose a file to upload.");
@@ -216,12 +286,18 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       else if (def.id === "protect") {
         const password = fields.password ?? "";
         if (password.length < 4) throw new PdfServerError(400, "BAD_PASSWORD", "Use a password with at least 4 characters.");
+        if (password.length > PDF_PASSWORD_MAX || (fields.ownerPassword ?? "").length > PDF_PASSWORD_MAX) throw new PdfServerError(400, "BAD_PASSWORD", `Use a password with at most ${PDF_PASSWORD_MAX} characters.`);
+        if (fields.ownerPassword && fields.ownerPassword.length < 4) throw new PdfServerError(400, "BAD_PASSWORD", "Use a permissions password with at least 4 characters.");
+        if (fields.ownerPassword && fields.ownerPassword === password) throw new PdfServerError(400, "BAD_PASSWORD", "The permissions password must be different from the open password.");
         out = await protectPdf(dir, input, {
           password,
           ownerPassword: fields.ownerPassword || undefined,
           allowPrint: fields.allowPrint !== "0",
           allowCopy: fields.allowCopy === "1",
           allowEdit: fields.allowEdit === "1",
+          allowComments: fields.allowComments === undefined ? undefined : fields.allowComments === "1",
+          allowForms: fields.allowForms === undefined ? undefined : fields.allowForms === "1",
+          allowAssemble: fields.allowAssemble === undefined ? undefined : fields.allowAssemble === "1",
         });
       } else if (def.id === "unlock") {
         const r = await unlockPdf(dir, input, fields.password ?? "");
@@ -232,7 +308,11 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       const base = path.parse(name).name.replace(/[^\p{L}\p{N} ._-]+/gu, "").trim().slice(0, 80) || "document";
       const suffix = def.id === "repair" ? "-repaired" : def.id === "protect" ? "-protected" : def.id === "unlock" ? "-unlocked" : "";
       const fileName = `${base}${suffix}.pdf`;
-      const buf = await fs.readFile(out);
+      // BUG-1624: size-capped and streamed (not held in memory). The open handle keeps the data
+      // readable after `finally` removes the job folder.
+      const outSize = await checkOutput(out);
+      const fh = await fs.open(out, "r");
+      const body = fh.createReadStream();
       const perHour = plan === "admin" ? 0 : (plan === "pro" ? st.pro : st.free).perHour;
       reply
         .header("Content-Type", "application/pdf")
@@ -240,8 +320,9 @@ export async function pdfToolRoutes(app: FastifyInstance) {
         .header("Cache-Control", "no-store")
         .header("X-Pdf-Remaining", perHour ? String(Math.max(0, perHour - usedThisHour - 1)) : "unlimited");
       if (note) reply.header("X-Pdf-Note", note);
+      reply.header("Content-Length", String(outSize));
       eventId = null; // success: keep the event
-      return reply.send(buf);
+      return reply.send(body);
     } catch (err) {
       if (err instanceof PdfServerError) {
         if (err.status === 400 || err.status === 415 || err.status === 422) request.log.info({ tool, code: err.code }, "pdf server tool rejected");
@@ -279,7 +360,7 @@ export async function adminPdfToolRoutes(app: FastifyInstance) {
       where: { createdAt: { gte: new Date(Date.now() - 24 * HOUR) } },
       _count: { _all: true },
     });
-    return Object.fromEntries(rows.map((r) => [r.tool, r._count._all]));
+    return Object.fromEntries(rows.filter((r) => !r.tool.endsWith(FAILED)).map((r) => [r.tool, r._count._all]));
   }
 
   app.get("/settings/pdf-tools", async () => ({
