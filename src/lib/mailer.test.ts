@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addressOf, domainOf, senderAuthIssue } from "./mailer";
+import { SES_RELAY, addressOf, domainOf, senderAuthIssue } from "./mailer";
 
 test("mailer: addressOf parses display-name and bare forms", () => {
   assert.equal(addressOf('"Resume Builder" <Me@Example.com>'), "me@example.com");
@@ -28,4 +28,12 @@ test("mailer: Gmail From must match the Gmail user", () => {
 test("mailer: non-Google relays are not SPF-checked; missing From is flagged", () => {
   assert.equal(senderAuthIssue({ host: "smtp.mailgun.org", user: "postmaster@acme.com", from: "no-reply@acme.com", spf: null }), null);
   assert.match(senderAuthIssue({ host: "smtp.gmail.com", user: "", from: "Resume Builder", spf: null }) || "", /no valid email/);
+});
+
+test("mailer: Amazon SES relay is valid without an SPF include (DKIM-aligned)", () => {
+  assert.ok(SES_RELAY.test("email-smtp.us-east-2.amazonaws.com"));
+  assert.ok(!SES_RELAY.test("smtp.gmail.com"));
+  assert.equal(senderAuthIssue({ host: "email-smtp.us-east-2.amazonaws.com", user: "AKIAEXAMPLE", from: '"Resume Builder" <noreply@elevatesofts.com>', spf: null }), null);
+  assert.equal(senderAuthIssue({ host: "email-smtp.us-east-2.amazonaws.com", user: "AKIAEXAMPLE", from: "noreply@acme.com", spf: "v=spf1 include:mailgun.org ~all" }), null);
+  assert.match(senderAuthIssue({ host: "email-smtp.us-east-2.amazonaws.com", user: "AKIAEXAMPLE", from: "Resume Builder", spf: null }) || "", /no valid email/);
 });

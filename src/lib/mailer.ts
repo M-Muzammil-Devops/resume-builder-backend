@@ -39,6 +39,8 @@ export function domainOf(address: string): string {
 
 const GOOGLE_RELAYS = /(^|\.)(gmail|googlemail|google)\.com$/i;
 const GOOGLE_MAIL_DOMAINS = new Set(["gmail.com", "googlemail.com"]);
+/** Amazon SES SMTP endpoints (email-smtp.<region>.amazonaws.com). */
+export const SES_RELAY = /^email-smtp(-fips)?\.[a-z0-9-]+\.amazonaws\.com$/i;
 
 /**
  * Sender-authentication check. Gmail's relay answers "250 OK" even when the receiving side will
@@ -50,7 +52,10 @@ export function senderAuthIssue(input: { host: string; user: string; from: strin
   const fromAddr = addressOf(input.from);
   const fromDomain = domainOf(fromAddr);
   if (!fromDomain) return "SMTP_FROM has no valid email address";
-  if (!GOOGLE_RELAYS.test(input.host)) return null; // only the Google relay is checked here
+  // SES: the From domain is a verified SES identity signed with Easy DKIM (aligned), and the default
+  // MAIL FROM (amazonses.com) passes SPF on its own, so no SPF include is needed on the From domain.
+  if (SES_RELAY.test(input.host)) return null;
+  if (!GOOGLE_RELAYS.test(input.host)) return null; // only the Google relay is SPF-checked here
   if (GOOGLE_MAIL_DOMAINS.has(fromDomain)) {
     const userAddr = input.user.toLowerCase();
     return userAddr && userAddr !== fromAddr
