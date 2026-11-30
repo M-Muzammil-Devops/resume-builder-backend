@@ -35,6 +35,7 @@ model User {
   loginEvents      LoginEvent[]
   authTokens       AuthToken[]
   exportEvents     ExportEvent[]
+  pdfToolEvents    PdfToolEvent[]
   oauthAccounts    OAuthAccount[]
 
   @@index([role])
@@ -158,6 +159,20 @@ model ExportEvent {
 
   @@index([userId, createdAt])
   @@index([resumeId])
+  @@index([createdAt])
+}
+
+/// One row per PDF tool task a user starts (browser and server tools); drives the hourly plan caps.
+model PdfToolEvent {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tool      String
+  files     Int      @default(1)
+  bytes     Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([userId, tool, createdAt])
   @@index([createdAt])
 }
 

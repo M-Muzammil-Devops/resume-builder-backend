@@ -326,6 +326,21 @@ src/lib/audio/jobStore.ts     Redis / memory job store (1 h TTL)
 
 Tests: `src/lib/audio/media.test.ts`, `jobStore.test.ts`, `dfWorker.test.ts` and `src/routes/audio.test.ts` (part of `npm test`); worker: `npm run test:worker`.
 
+## PDF tools (limits and usage)
+
+The 11 live PDF tools (Batch A) run in the user's browser, so the API never receives the files. It only enforces the **Free / Pro** limits and counts tasks.
+
+| Method | Path | Auth | What |
+|---|---|---|---|
+| GET | `/pdf-tools/limits` | user | Plan (`free`/`pro`/`admin`) and per tool: `live`, `enabled`, `maxMb`, `maxFiles`, `perHour`, `usedThisHour`, plus the Pro limits |
+| POST | `/pdf-tools/usage` | user | `{ tool, files: [{ size }] }` → checks the limits and records a `PdfToolEvent`. Blocked: `403`/`429` `{ code: "PDF_LIMIT", reason: files\|file_size\|hourly\|disabled, limit, plan, upgrade, retryAfter }`; a tool that is not live → `403 PDF_TOOL_UNAVAILABLE`. 60 requests/min per user |
+| GET / PUT | `/admin/settings/pdf-tools` | admin (`canSystem` to write) | Read / save the per-tool limits (zod-validated, audited); GET also returns tasks per tool in the last 24 h |
+
+- Catalog and defaults: `src/shared/pdfTools.ts` (24 tools, `live` flag, `checkPdfTask`). Settings live in `AppSetting` key `pdfTools` (30 s cache, `src/lib/pdfToolSettings.ts`).
+- Defaults: browser tools Free 25 MB · 10 tasks/hour, Pro 100 MB · 200/hour; server tools (Batch B/C) Free 10 MB · 1 file · 3/hour, Pro 50 MB · 30/hour. Files per task: Merge 10/50, JPG to PDF 20/100, other multi-file tools 5/20. `perHour: 0` = unlimited. Admins are never limited.
+- Migration `20261130160000_pdf_tools` adds the `PdfToolEvent` table only (additive). Run `npx prisma migrate deploy` after pulling.
+- No new system packages are needed for Batch A. Batch B/C (Repair, Protect, Unlock, Word/Excel to PDF, PDF to Word) will need `qpdf` and LibreOffice headless on the server.
+
 ## Users & Activity, cookie consent, PDF & template control (admin)
 
 **Migration:** `prisma/migrations/20261124020000_activity_consent_pdf_control` adds the `LoginEvent`
