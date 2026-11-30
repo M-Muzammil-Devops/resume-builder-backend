@@ -340,6 +340,7 @@ All **24 PDF tools are live**. 19 run in the user's browser (the API never recei
 - Catalog and defaults: `src/shared/pdfTools.ts` (24 tools, `live`, `kind: browser|server`, `checkPdfTask`). Settings live in `AppSetting` key `pdfTools` (30 s cache, `src/lib/pdfToolSettings.ts`).
 - Defaults: browser tools Free 25 MB · 10 tasks/hour, Pro 100 MB · 200/hour; server tools Free 10 MB · 3/hour, Pro 50 MB · 30/hour. Files per task: Merge 10/50, JPG to PDF and Scan 20/100, Compare 2, other multi-file tools 5/20. `perHour: 0` = unlimited. Admins are never limited (server tools: 100 MB, nginx allows 110 MB).
 - Migration `20261130160000_pdf_tools` adds the `PdfToolEvent` table only (additive). Run `npx prisma migrate deploy` after pulling.
+- **Pro-only features** (BUG-1601): `settings.features.editTextProOnly` (default `false` = Free can use **Edit Text**). `GET /pdf-tools/limits` returns `features.editText { proOnly, allowed }`; the browser sends `feature: "edit-text"` in `POST /pdf-tools/usage` when it saves text edits, and a Free user gets `403 PDF_LIMIT reason: pro_feature` when the switch is on. The admin PUT accepts `features: { editTextProOnly }` (audited).
 
 ### Dependency security (QA run 14, BUG-1502)
 

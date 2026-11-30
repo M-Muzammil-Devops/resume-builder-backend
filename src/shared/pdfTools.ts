@@ -39,7 +39,14 @@ export const PDF_TOOL_IDS = new Set(PDF_TOOL_DEFS.map((t) => t.id));
 /** Per plan: max MB per file, max files per task (multi tools only), tasks per hour (0 = unlimited). */
 export type PdfPlanLimit = { maxMb: number; maxFiles: number; perHour: number };
 export type PdfToolSetting = { enabled: boolean; free: PdfPlanLimit; pro: PdfPlanLimit };
-export type PdfToolSettings = { tools: Record<string, PdfToolSetting> };
+/**
+ * Feature switches inside a tool. `editTextProOnly`: Edit PDF > Edit Text (change existing text) for
+ * Pro only. Default false: Free users get it under the normal Edit PDF limits (BUG-1601).
+ */
+export type PdfToolFeatures = { editTextProOnly: boolean };
+export type PdfToolSettings = { tools: Record<string, PdfToolSetting>; features: PdfToolFeatures };
+export const PDF_TOOL_FEATURES = ["edit-text"] as const;
+export type PdfToolFeature = (typeof PDF_TOOL_FEATURES)[number];
 
 export const PDF_LIMIT_BOUNDS = { maxMb: [1, 500], maxFiles: [1, 500], perHour: [0, 10000] } as const;
 
@@ -54,7 +61,7 @@ function defaultFor(t: PdfToolDef): PdfToolSetting {
 }
 
 export function defaultPdfToolSettings(): PdfToolSettings {
-  return { tools: Object.fromEntries(PDF_TOOL_DEFS.map((t) => [t.id, defaultFor(t)])) };
+  return { tools: Object.fromEntries(PDF_TOOL_DEFS.map((t) => [t.id, defaultFor(t)])), features: { editTextProOnly: false } };
 }
 
 function clampInt(v: unknown, [min, max]: readonly [number, number], fallback: number): number {
@@ -75,7 +82,8 @@ export function normalizePdfToolSettings(raw: unknown): PdfToolSettings {
   const d = defaultPdfToolSettings();
   const o = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const tools = o.tools && typeof o.tools === "object" ? (o.tools as Record<string, unknown>) : {};
-  const out: PdfToolSettings = { tools: {} };
+  const f = o.features && typeof o.features === "object" ? (o.features as Record<string, unknown>) : {};
+  const out: PdfToolSettings = { tools: {}, features: { editTextProOnly: typeof f.editTextProOnly === "boolean" ? f.editTextProOnly : d.features.editTextProOnly } };
   for (const t of PDF_TOOL_DEFS) {
     const def = d.tools[t.id];
     const r = tools[t.id] && typeof tools[t.id] === "object" ? (tools[t.id] as Record<string, unknown>) : {};
@@ -91,7 +99,7 @@ export function normalizePdfToolSettings(raw: unknown): PdfToolSettings {
 export type PdfPlan = "free" | "pro" | "admin";
 export type PdfLimitCheck =
   | { ok: true }
-  | { ok: false; reason: "unknown" | "disabled" | "not_live" | "files" | "file_size" | "hourly"; message: string; limit?: number };
+  | { ok: false; reason: "unknown" | "disabled" | "not_live" | "files" | "file_size" | "hourly" | "pro_feature"; message: string; limit?: number };
 
 /** Pure check used by POST /pdf-tools/usage (admins have no caps). */
 export function checkPdfTask(
@@ -99,7 +107,8 @@ export function checkPdfTask(
   plan: PdfPlan,
   tool: string,
   sizes: number[],
-  usedThisHour: number
+  usedThisHour: number,
+  feature?: PdfToolFeature
 ): PdfLimitCheck {
   const def = PDF_TOOL_DEFS.find((t) => t.id === tool);
   if (!def) return { ok: false, reason: "unknown", message: "Unknown PDF tool." };
@@ -107,6 +116,9 @@ export function checkPdfTask(
   const st = settings.tools[tool];
   if (!st?.enabled) return { ok: false, reason: "disabled", message: `${def.title} is turned off right now.` };
   if (plan === "admin") return { ok: true };
+  if (feature === "edit-text" && tool === "pdf-editor" && plan === "free" && settings.features?.editTextProOnly) {
+    return { ok: false, reason: "pro_feature", message: "Edit Text (changing the existing text of a PDF) is part of Pro." };
+  }
   const lim = plan === "pro" ? st.pro : st.free;
   const maxFiles = def.multi ? lim.maxFiles : 1;
   if (sizes.length > maxFiles) {

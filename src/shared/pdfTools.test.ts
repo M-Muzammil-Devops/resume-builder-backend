@@ -51,3 +51,20 @@ test("pdf tools: free vs pro vs admin checks", () => {
   s.tools.rotate.free.perHour = 0;
   assert.equal(checkPdfTask(s, "free", "rotate", [MB], 10000).ok, true, "0 = unlimited");
 });
+
+test("pdf tools: Edit Text is Free by default; the admin switch makes it Pro-only (BUG-1601)", () => {
+  const d = defaultPdfToolSettings();
+  assert.equal(d.features.editTextProOnly, false);
+  assert.equal(checkPdfTask(d, "free", "pdf-editor", [MB], 0, "edit-text").ok, true, "Free may edit text by default");
+  const s = normalizePdfToolSettings({ tools: {}, features: { editTextProOnly: true } });
+  assert.equal(s.features.editTextProOnly, true);
+  const free = checkPdfTask(s, "free", "pdf-editor", [MB], 0, "edit-text");
+  assert.equal(!free.ok && free.reason, "pro_feature");
+  assert.equal(checkPdfTask(s, "free", "pdf-editor", [MB], 0).ok, true, "adding items stays Free");
+  assert.equal(checkPdfTask(s, "pro", "pdf-editor", [MB], 0, "edit-text").ok, true);
+  assert.equal(checkPdfTask(s, "admin", "pdf-editor", [MB], 0, "edit-text").ok, true);
+  // still under the normal hourly limit
+  const h = checkPdfTask(d, "free", "pdf-editor", [MB], d.tools["pdf-editor"].free.perHour, "edit-text");
+  assert.equal(!h.ok && h.reason, "hourly");
+  assert.equal(normalizePdfToolSettings({ features: { editTextProOnly: "yes" } }).features.editTextProOnly, false, "bad value -> default");
+});

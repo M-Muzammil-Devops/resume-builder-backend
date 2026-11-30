@@ -10,7 +10,7 @@ import { auditAdmin } from "../lib/adminAudit";
 import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
 import { OFFICE_EXT, PdfServerError, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
-import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
+import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, PDF_TOOL_FEATURES, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
 
 const HOUR = 3_600_000;
 
@@ -59,6 +59,7 @@ async function sendBlocked(reply: Reply, check: Blocked, plan: PdfPlan, userId: 
 const usageSchema = z.object({
   tool: z.string().min(1).max(40),
   files: z.array(z.object({ size: z.number().int().min(0).max(5 * 1024 * 1024 * 1024) })).min(1).max(500),
+  feature: z.enum(PDF_TOOL_FEATURES).optional(),
 });
 
 /**
@@ -80,8 +81,10 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     // BUG-1519: seconds until the oldest task of the hour drops out (the popup shows the wait time).
     const now = Date.now();
     const resetBy = new Map(used.map((u) => [u.tool, u._min.createdAt ? Math.max(1, Math.ceil((u._min.createdAt.getTime() + HOUR - now) / 1000)) : 0]));
+    const editTextProOnly = settings.features.editTextProOnly;
     return {
       plan,
+      features: { editText: { proOnly: editTextProOnly, allowed: !editTextProOnly || plan !== "free" } },
       tools: Object.fromEntries(
         PDF_TOOL_DEFS.map((t) => {
           const st = settings.tools[t.id];
@@ -112,13 +115,13 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     if (tooFast(userId)) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
     const parsed = usageSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid PDF task" });
-    const { tool, files } = parsed.data;
+    const { tool, files, feature } = parsed.data;
     if (PDF_TOOL_DEFS.find((t) => t.id === tool)?.kind === "server") return reply.code(400).send({ error: "This tool runs on the server: use /pdf-tools/run.", code: "PDF_SERVER_TOOL" });
     const [settings, plan] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role)]);
     const since = new Date(Date.now() - HOUR);
     const usedThisHour = await prisma.pdfToolEvent.count({ where: { userId, tool, createdAt: { gte: since } } });
     const sizes = files.map((f) => f.size);
-    const check = checkPdfTask(settings, plan, tool, sizes, usedThisHour);
+    const check = checkPdfTask(settings, plan, tool, sizes, usedThisHour, feature);
     if (!check.ok) return sendBlocked(reply, check, plan, userId, tool, since);
     const bytes = Math.min(2_000_000_000, sizes.reduce((a, b) => a + b, 0));
     await prisma.pdfToolEvent.create({ data: { userId, tool, files: files.length, bytes } });
@@ -246,7 +249,8 @@ const limitSchema = z.object({
   perHour: z.number().int().min(PDF_LIMIT_BOUNDS.perHour[0]).max(PDF_LIMIT_BOUNDS.perHour[1]),
 });
 const settingsSchema = z.object({
-  tools: z.record(z.string().max(40), z.object({ enabled: z.boolean(), free: limitSchema, pro: limitSchema })),
+  tools: z.record(z.string().max(40), z.object({ enabled: z.boolean(), free: limitSchema, pro: limitSchema })).default({}),
+  features: z.object({ editTextProOnly: z.boolean() }).partial().optional(),
 });
 
 /** Admin Settings > PDF Tools limits (mounted under /admin; read = console access, write = System). */
@@ -277,8 +281,9 @@ export async function adminPdfToolRoutes(app: FastifyInstance) {
     const unknown = Object.keys(parsed.data.tools).filter((id) => !PDF_TOOL_DEFS.some((t) => t.id === id));
     if (unknown.length) return reply.code(400).send({ error: `Unknown tool: ${unknown[0]}` });
     const before = await getPdfToolSettings(true);
-    const settings = await savePdfToolSettings({ tools: { ...before.tools, ...parsed.data.tools } });
+    const settings = await savePdfToolSettings({ tools: { ...before.tools, ...parsed.data.tools }, features: { ...before.features, ...(parsed.data.features ?? {}) } });
     const changed = Object.keys(parsed.data.tools).filter((id) => JSON.stringify(before.tools[id]) !== JSON.stringify(settings.tools[id]));
+    if (before.features.editTextProOnly !== settings.features.editTextProOnly) changed.push("features.editTextProOnly");
     await auditAdmin(request, "settings.pdfTools", "settings", "pdfTools", { changed });
     return { settings, catalog: PDF_TOOL_DEFS, usage24h: await usage24h() };
   });
