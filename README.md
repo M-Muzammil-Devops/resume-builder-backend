@@ -328,18 +328,37 @@ Tests: `src/lib/audio/media.test.ts`, `jobStore.test.ts`, `dfWorker.test.ts` and
 
 ## PDF tools (limits and usage)
 
-The 11 live PDF tools (Batch A) run in the user's browser, so the API never receives the files. It only enforces the **Free / Pro** limits and counts tasks.
+All **24 PDF tools are live**. 19 run in the user's browser (the API never receives those files; it only enforces the **Free / Pro** limits and counts tasks). 5 run on this server: **Repair, Protect, Unlock** (qpdf) and **Word to PDF, Excel to PDF** (LibreOffice headless).
 
 | Method | Path | Auth | What |
 |---|---|---|---|
 | GET | `/pdf-tools/limits` | user | Plan (`free`/`pro`/`admin`) and per tool: `live`, `enabled`, `maxMb`, `maxFiles`, `perHour`, `usedThisHour`, plus the Pro limits |
-| POST | `/pdf-tools/usage` | user | `{ tool, files: [{ size }] }` → checks the limits and records a `PdfToolEvent`. Blocked: `403`/`429` `{ code: "PDF_LIMIT", reason: files\|file_size\|hourly\|disabled, limit, plan, upgrade, retryAfter }`; a tool that is not live → `403 PDF_TOOL_UNAVAILABLE`. 60 requests/min per user |
+| POST | `/pdf-tools/usage` | user | Browser tools: `{ tool, files: [{ size }] }` → checks the limits and records a `PdfToolEvent`. Blocked: `403`/`429` `{ code: "PDF_LIMIT", reason: files\|file_size\|hourly, limit, plan, upgrade, retryAfter }`; switched off → `403 PDF_TOOL_UNAVAILABLE`; server tools → `400 PDF_SERVER_TOOL`. 60 requests/min per user |
+| POST | `/pdf-tools/run/:tool` | user | Server tools. Multipart: `file` (one file) + fields (`password`, `allowPrint`/`allowCopy`/`allowEdit` = `1`/`0` for protect; `password` for unlock). Checks the plan **on the upload itself** (size read from the stream, hourly count), records the task, processes it and returns `application/pdf` (`Content-Disposition` with a UTF-8 name, `X-Pdf-Remaining`, `X-Pdf-Note: not-locked` when Unlock got a PDF without a password). Errors: `PDF_LIMIT` as above, `415 UNSUPPORTED_FORMAT` (extension or magic bytes do not match), `422 NOT_PDF / ENCRYPTED / REPAIR_FAILED / CONVERT_FAILED / CONVERT_TIMEOUT`, `400 WRONG_PASSWORD / BAD_PASSWORD`, `503 PDF_BUSY` (queue full) / `PDF_TOOL_UNAVAILABLE` (binary missing). A failed task does **not** count toward the hourly limit. 20 requests/min per user |
 | GET / PUT | `/admin/settings/pdf-tools` | admin (`canSystem` to write) | Read / save the per-tool limits (zod-validated, audited); GET also returns tasks per tool in the last 24 h |
 
-- Catalog and defaults: `src/shared/pdfTools.ts` (24 tools, `live` flag, `checkPdfTask`). Settings live in `AppSetting` key `pdfTools` (30 s cache, `src/lib/pdfToolSettings.ts`).
-- Defaults: browser tools Free 25 MB · 10 tasks/hour, Pro 100 MB · 200/hour; server tools (Batch B/C) Free 10 MB · 1 file · 3/hour, Pro 50 MB · 30/hour. Files per task: Merge 10/50, JPG to PDF 20/100, other multi-file tools 5/20. `perHour: 0` = unlimited. Admins are never limited.
+- Catalog and defaults: `src/shared/pdfTools.ts` (24 tools, `live`, `kind: browser|server`, `checkPdfTask`). Settings live in `AppSetting` key `pdfTools` (30 s cache, `src/lib/pdfToolSettings.ts`).
+- Defaults: browser tools Free 25 MB · 10 tasks/hour, Pro 100 MB · 200/hour; server tools Free 10 MB · 3/hour, Pro 50 MB · 30/hour. Files per task: Merge 10/50, JPG to PDF and Scan 20/100, Compare 2, other multi-file tools 5/20. `perHour: 0` = unlimited. Admins are never limited (server tools: 100 MB, nginx allows 110 MB).
 - Migration `20261130160000_pdf_tools` adds the `PdfToolEvent` table only (additive). Run `npx prisma migrate deploy` after pulling.
-- No new system packages are needed for Batch A. Batch B/C (Repair, Protect, Unlock, Word/Excel to PDF, PDF to Word) will need `qpdf` and LibreOffice headless on the server.
+
+### Server tools: packages and sandbox (`src/lib/pdfServer.ts`)
+
+- **Packages (host):** `sudo apt-get install -y --no-install-recommends qpdf libreoffice-core libreoffice-writer libreoffice-calc fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea`. The Docker image installs the same list.
+- **Job folders:** `/var/lib/rb-pdf/j<time>-<random>` (`PDF_WORK_DIR`; falls back to `$TMPDIR/rb-pdf`), mode 0700, deleted in a `finally` right after the reply. Upload limits are applied while streaming.
+- **qpdf** runs as the API user with a 60 s kill timer (`PDF_QPDF_TIMEOUT_MS`), at most 2 at a time. Passwords are passed through 0600 files (`@argfile`, `--password-file`) and removed at once, so they never show in `ps` or logs. Protect uses AES-256 with a random owner password.
+- **LibreOffice** runs **one conversion at a time** (FIFO queue, `PDF_SERVER_MAX_QUEUE` = 6 waiting, then `503 PDF_BUSY`) through `deploy/host/rb-office-convert`, which runs `soffice --headless --convert-to pdf` in a transient systemd unit as the system user **`rbconv`**: `PrivateNetwork=yes` (no network), `MemoryMax=700M`, `MemorySwapMax=512M`, `CPUQuota=150%`, `TasksMax=64`, `RuntimeMaxSec=120`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`; only the job folder is writable. Its memory is outside the API's own cgroup, so it never pushes the API to its `MemoryMax`. File types are checked by extension **and** magic bytes (ZIP / OLE / RTF / text).
+- **Host setup (once):**
+
+```bash
+sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin rbconv
+sudo install -d -o ubuntu -g ubuntu -m 0711 /var/lib/rb-pdf
+sudo install -o root -g root -m 0755 deploy/host/rb-office-convert /usr/local/bin/rb-office-convert
+echo "ubuntu ALL=(root) NOPASSWD: /usr/local/bin/rb-office-convert" | sudo tee /etc/sudoers.d/rb-office-convert
+sudo chmod 0440 /etc/sudoers.d/rb-office-convert && sudo visudo -cf /etc/sudoers.d/rb-office-convert
+echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-rb-swap.conf && sudo sysctl -p /etc/sysctl.d/99-rb-swap.conf   # with the 4 GB /swapfile
+```
+
+- **Docker / local dev:** set `PDF_OFFICE_WRAPPER=` (empty) to call `soffice` directly (the container, non-root, is the sandbox; give it a memory limit). `PDF_QPDF_BIN`, `PDF_SOFFICE_BIN`, `PDF_OFFICE_TIMEOUT_MS` override the defaults. If a binary is missing the tool answers `503 PDF_TOOL_UNAVAILABLE` instead of failing.
 
 ## Users & Activity, cookie consent, PDF & template control (admin)
 

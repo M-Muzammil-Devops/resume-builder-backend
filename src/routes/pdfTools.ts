@@ -1,10 +1,15 @@
 import type { FastifyInstance } from "fastify";
+import { createWriteStream } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { adminGuard } from "../lib/adminAuth";
 import { auditAdmin } from "../lib/adminAudit";
 import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
+import { OFFICE_EXT, PdfServerError, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
 import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
 
 const HOUR = 3_600_000;
@@ -23,6 +28,32 @@ function tooFast(userId: string, perMinute = 60): boolean {
 async function planOf(userId: string, role?: string): Promise<PdfPlan> {
   const u = await prisma.user.findUnique({ where: { id: userId }, select: { role: true, plan: true } });
   return exportPlanOf(u?.role ?? role, u?.plan);
+}
+
+type Reply = import("fastify").FastifyReply;
+type Blocked = Exclude<ReturnType<typeof checkPdfTask>, { ok: true }>;
+
+/** Same JSON for a blocked task on every route: code PDF_LIMIT (+ upgrade hint) or PDF_TOOL_UNAVAILABLE. */
+async function sendBlocked(reply: Reply, check: Blocked, plan: PdfPlan, userId: string, tool: string, since: Date) {
+  if (check.reason === "unknown") return reply.code(404).send({ error: check.message, code: "PDF_TOOL_UNKNOWN" });
+  if (check.reason === "not_live" || check.reason === "disabled") {
+    return reply.code(403).send({ error: check.message, code: "PDF_TOOL_UNAVAILABLE" });
+  }
+  let retryAfter: number | undefined;
+  if (check.reason === "hourly") {
+    const oldest = await prisma.pdfToolEvent.findFirst({ where: { userId, tool, createdAt: { gte: since } }, orderBy: { createdAt: "asc" }, select: { createdAt: true } });
+    retryAfter = oldest ? Math.max(1, Math.ceil((oldest.createdAt.getTime() + HOUR - Date.now()) / 1000)) : 3600;
+    reply.header("Retry-After", String(retryAfter));
+  }
+  return reply.code(check.reason === "hourly" ? 429 : 403).send({
+    error: check.message,
+    code: "PDF_LIMIT",
+    reason: check.reason,
+    limit: check.limit,
+    plan,
+    upgrade: plan === "free",
+    ...(retryAfter ? { retryAfter } : {}),
+  });
 }
 
 const usageSchema = z.object({
@@ -76,37 +107,130 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     const parsed = usageSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid PDF task" });
     const { tool, files } = parsed.data;
+    if (PDF_TOOL_DEFS.find((t) => t.id === tool)?.kind === "server") return reply.code(400).send({ error: "This tool runs on the server: use /pdf-tools/run.", code: "PDF_SERVER_TOOL" });
     const [settings, plan] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role)]);
     const since = new Date(Date.now() - HOUR);
     const usedThisHour = await prisma.pdfToolEvent.count({ where: { userId, tool, createdAt: { gte: since } } });
     const sizes = files.map((f) => f.size);
     const check = checkPdfTask(settings, plan, tool, sizes, usedThisHour);
-    if (!check.ok) {
-      if (check.reason === "unknown") return reply.code(404).send({ error: check.message, code: "PDF_TOOL_UNKNOWN" });
-      if (check.reason === "not_live" || check.reason === "disabled") {
-        return reply.code(403).send({ error: check.message, code: "PDF_TOOL_UNAVAILABLE" });
-      }
-      let retryAfter: number | undefined;
-      if (check.reason === "hourly") {
-        const oldest = await prisma.pdfToolEvent.findFirst({ where: { userId, tool, createdAt: { gte: since } }, orderBy: { createdAt: "asc" }, select: { createdAt: true } });
-        retryAfter = oldest ? Math.max(1, Math.ceil((oldest.createdAt.getTime() + HOUR - Date.now()) / 1000)) : 3600;
-        reply.header("Retry-After", String(retryAfter));
-      }
-      return reply.code(check.reason === "hourly" ? 429 : 403).send({
-        error: check.message,
-        code: "PDF_LIMIT",
-        reason: check.reason,
-        limit: check.limit,
-        plan,
-        upgrade: plan === "free",
-        ...(retryAfter ? { retryAfter } : {}),
-      });
-    }
+    if (!check.ok) return sendBlocked(reply, check, plan, userId, tool, since);
     const bytes = Math.min(2_000_000_000, sizes.reduce((a, b) => a + b, 0));
     await prisma.pdfToolEvent.create({ data: { userId, tool, files: files.length, bytes } });
     const st = settings.tools[tool];
     const perHour = plan === "admin" ? 0 : (plan === "pro" ? st.pro : st.free).perHour;
     return { ok: true, usedThisHour: usedThisHour + 1, perHour, remaining: perHour ? Math.max(0, perHour - usedThisHour - 1) : null };
+  });
+
+  /**
+   * Server tools (qpdf / LibreOffice). One file per task, streamed to a private job folder, checked
+   * against the plan (size, tasks per hour), processed, sent back, then deleted. A failed conversion
+   * does not count toward the hourly limit.
+   */
+  app.post<{ Params: { tool: string } }>("/pdf-tools/run/:tool", { preHandler: [app.authenticate] }, async (request, reply) => {
+    const userId = request.user.userId;
+    const tool = request.params.tool;
+    if (tooFast(userId, 20)) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
+    const def = PDF_TOOL_DEFS.find((t) => t.id === tool);
+    if (!def || def.kind !== "server") return reply.code(404).send({ error: "Unknown PDF tool.", code: "PDF_TOOL_UNKNOWN" });
+    if (!request.isMultipart()) return reply.code(400).send({ error: "Upload a file.", code: "NO_FILE" });
+    const ready = serverToolsReady();
+    if (!(def.id === "word-to-pdf" || def.id === "excel-to-pdf" ? ready.office : ready.qpdf)) {
+      return reply.code(503).send({ error: `${def.title} is not available on this server yet.`, code: "PDF_TOOL_UNAVAILABLE" });
+    }
+    const [settings, plan] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role)]);
+    const since = new Date(Date.now() - HOUR);
+    const usedThisHour = await prisma.pdfToolEvent.count({ where: { userId, tool, createdAt: { gte: since } } });
+    // Pre-check with size 0 (enabled, live, hourly) before reading the upload.
+    const pre = checkPdfTask(settings, plan, tool, [0], usedThisHour);
+    if (!pre.ok) return sendBlocked(reply, pre, plan, userId, tool, since);
+    const st = settings.tools[tool];
+    const maxMb = plan === "admin" ? 100 : (plan === "pro" ? st.pro : st.free).maxMb;
+
+    const dir = await newJobDir();
+    let eventId: string | null = null;
+    try {
+      const fields: Record<string, string> = {};
+      let input = "";
+      let name = "";
+      let truncated = false;
+      const parts = request.parts({ limits: { fileSize: maxMb * 1024 * 1024 + 1, files: 1, fields: 8, fieldSize: 300 } });
+      for await (const part of parts) {
+        if (part.type === "file") {
+          if (input || part.fieldname !== "file") {
+            part.file.resume();
+            continue;
+          }
+          name = (part.filename || "file").replace(/[\\/\u0000-\u001f]/g, "").slice(-120) || "file";
+          const ext = path.extname(name).slice(1).toLowerCase();
+          const allowed = def.id === "word-to-pdf" || def.id === "excel-to-pdf" ? OFFICE_EXT[def.id] : ["pdf"];
+          if (!allowed.includes(ext)) {
+            part.file.resume();
+            throw new PdfServerError(415, "UNSUPPORTED_FORMAT", `Choose a ${allowed.map((e) => "." + e).join(", ")} file.`);
+          }
+          input = path.join(dir, `input.${ext}`);
+          await pipeline(part.file, createWriteStream(input, { mode: 0o600 }));
+          truncated = part.file.truncated;
+        } else {
+          fields[part.fieldname] = String(part.value ?? "").slice(0, 200);
+        }
+      }
+      if (!input) throw new PdfServerError(400, "NO_FILE", "Choose a file to upload.");
+      const size = truncated ? maxMb * 1024 * 1024 + 1 : (await fs.stat(input)).size;
+      if (size === 0) throw new PdfServerError(422, "EMPTY_FILE", "The file is empty.");
+      const check = checkPdfTask(settings, plan, tool, [size], usedThisHour);
+      if (!check.ok) return sendBlocked(reply, check, plan, userId, tool, since);
+      if (def.id === "word-to-pdf" || def.id === "excel-to-pdf") {
+        if (!officeMagicOk(path.extname(input).slice(1), await sniff(input))) throw new PdfServerError(415, "UNSUPPORTED_FORMAT", "This file does not look like the type its name says.");
+      }
+      const ev = await prisma.pdfToolEvent.create({ data: { userId, tool, files: 1, bytes: size }, select: { id: true } });
+      eventId = ev.id;
+
+      let out: string;
+      let note = "";
+      if (def.id === "repair") out = await repairPdf(dir, input);
+      else if (def.id === "protect") {
+        const password = fields.password ?? "";
+        if (password.length < 4) throw new PdfServerError(400, "BAD_PASSWORD", "Use a password with at least 4 characters.");
+        out = await protectPdf(dir, input, {
+          password,
+          ownerPassword: fields.ownerPassword || undefined,
+          allowPrint: fields.allowPrint !== "0",
+          allowCopy: fields.allowCopy === "1",
+          allowEdit: fields.allowEdit === "1",
+        });
+      } else if (def.id === "unlock") {
+        const r = await unlockPdf(dir, input, fields.password ?? "");
+        out = r.file;
+        if (!r.wasLocked) note = "not-locked";
+      } else out = await officeToPdf(dir, input);
+
+      const base = path.parse(name).name.replace(/[^\p{L}\p{N} ._-]+/gu, "").trim().slice(0, 80) || "document";
+      const suffix = def.id === "repair" ? "-repaired" : def.id === "protect" ? "-protected" : def.id === "unlock" ? "-unlocked" : "";
+      const fileName = `${base}${suffix}.pdf`;
+      const buf = await fs.readFile(out);
+      const perHour = plan === "admin" ? 0 : (plan === "pro" ? st.pro : st.free).perHour;
+      reply
+        .header("Content-Type", "application/pdf")
+        .header("Content-Disposition", `attachment; filename="${fileName.replace(/[^\x20-\x7e]/g, "_").replace(/"/g, "")}"; filename*=UTF-8''${encodeURIComponent(fileName)}`)
+        .header("Cache-Control", "no-store")
+        .header("X-Pdf-Remaining", perHour ? String(Math.max(0, perHour - usedThisHour - 1)) : "unlimited");
+      if (note) reply.header("X-Pdf-Note", note);
+      eventId = null; // success: keep the event
+      return reply.send(buf);
+    } catch (err) {
+      if (err instanceof PdfServerError) {
+        if (err.status === 400 || err.status === 415 || err.status === 422) request.log.info({ tool, code: err.code }, "pdf server tool rejected");
+        return reply.code(err.status).send({ error: err.message, code: err.code });
+      }
+      const e = err as { code?: string; statusCode?: number };
+      if (e.code === "FST_REQ_FILE_TOO_LARGE" || e.statusCode === 413) {
+        return reply.code(403).send({ error: `Your plan allows files up to ${maxMb} MB for ${def.title}.`, code: "PDF_LIMIT", reason: "file_size", limit: maxMb, plan, upgrade: plan === "free" });
+      }
+      throw err;
+    } finally {
+      if (eventId) await prisma.pdfToolEvent.delete({ where: { id: eventId } }).catch(() => undefined);
+      await removeJobDir(dir);
+    }
   });
 }
 

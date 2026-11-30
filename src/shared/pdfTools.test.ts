@@ -4,11 +4,15 @@ import { PDF_TOOL_DEFS, checkPdfTask, defaultPdfToolSettings, normalizePdfToolSe
 
 const MB = 1024 * 1024;
 
-test("pdf tools: 24 tools, Batch A browser tools are live", () => {
+test("pdf tools: 24 tools, all live; only qpdf / LibreOffice tools run on the server", () => {
   assert.equal(PDF_TOOL_DEFS.length, 24);
-  const live = PDF_TOOL_DEFS.filter((t) => t.live).map((t) => t.id).sort();
-  assert.deepEqual(live, ["crop", "extract-pages", "jpg-to-pdf", "merge", "organize", "page-numbers", "pdf-to-jpg", "remove-pages", "rotate", "split", "watermark"]);
-  assert.ok(PDF_TOOL_DEFS.filter((t) => t.live).every((t) => t.kind === "browser"));
+  assert.ok(PDF_TOOL_DEFS.every((t) => t.live));
+  const server = PDF_TOOL_DEFS.filter((t) => t.kind === "server").map((t) => t.id).sort();
+  assert.deepEqual(server, ["excel-to-pdf", "protect", "repair", "unlock", "word-to-pdf"]);
+  const d = defaultPdfToolSettings();
+  assert.equal(d.tools["word-to-pdf"].free.maxMb, 10, "server tools: smaller Free files");
+  assert.equal(d.tools.compare.free.maxFiles, 2);
+  assert.equal(d.tools.compare.pro.maxFiles, 2);
   for (const gone of ["compress", "ocr", "redact", "html-to-pdf", "pdf-to-pdfa", "powerpoint-to-pdf"]) assert.ok(!PDF_TOOL_DEFS.some((t) => t.id === gone));
 });
 
@@ -37,8 +41,9 @@ test("pdf tools: free vs pro vs admin checks", () => {
   const hourly = checkPdfTask(s, "free", "rotate", [MB], s.tools.rotate.free.perHour);
   assert.equal(!hourly.ok && hourly.reason, "hourly");
   assert.equal(checkPdfTask(s, "admin", "rotate", [400 * MB], 9999).ok, true);
-  const soon = checkPdfTask(s, "pro", "word-to-pdf", [MB], 0);
-  assert.equal(!soon.ok && soon.reason, "not_live");
+  const big = checkPdfTask(s, "free", "word-to-pdf", [12 * MB], 0);
+  assert.equal(!big.ok && big.reason, "file_size");
+  assert.equal(checkPdfTask(s, "pro", "word-to-pdf", [12 * MB], 0).ok, true);
   assert.equal(!checkPdfTask(s, "free", "compress", [MB], 0).ok, true);
   s.tools.crop.enabled = false;
   const off = checkPdfTask(s, "admin", "crop", [MB], 0);

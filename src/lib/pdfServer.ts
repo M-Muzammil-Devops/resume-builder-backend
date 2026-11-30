@@ -1,0 +1,229 @@
+/**
+ * Server-side PDF tools (Batch C): qpdf (Repair, Protect, Unlock) and LibreOffice headless
+ * (Word / Excel to PDF). Files live in a private job folder and are deleted right after the reply.
+ *
+ * LibreOffice runs through deploy/host/rb-office-convert (installed as /usr/local/bin/rb-office-convert,
+ * allowed via sudoers): a transient systemd unit as the low-privilege "rbconv" user, no network,
+ * memory cap and a hard timeout. Only one conversion runs at a time; a short queue waits.
+ * Passwords never reach the process list: qpdf reads them from 0600 files (@argfile / --password-file).
+ */
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+export class PdfServerError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const pdfServerCfg = {
+  workDir: process.env.PDF_WORK_DIR || (existsSync("/var/lib/rb-pdf") ? "/var/lib/rb-pdf" : path.join(os.tmpdir(), "rb-pdf")),
+  qpdf: process.env.PDF_QPDF_BIN || "/usr/bin/qpdf",
+  soffice: process.env.PDF_SOFFICE_BIN || "/usr/bin/soffice",
+  /** Root-owned wrapper (sudo -n). Empty = run soffice directly (local development only). */
+  officeWrapper: process.env.PDF_OFFICE_WRAPPER ?? "/usr/local/bin/rb-office-convert",
+  officeTimeoutMs: Number(process.env.PDF_OFFICE_TIMEOUT_MS) || 120_000,
+  qpdfTimeoutMs: Number(process.env.PDF_QPDF_TIMEOUT_MS) || 60_000,
+  maxQueue: Number(process.env.PDF_SERVER_MAX_QUEUE) || 6,
+};
+
+export function serverToolsReady(): { qpdf: boolean; office: boolean } {
+  const wrapperOk = !pdfServerCfg.officeWrapper || existsSync(pdfServerCfg.officeWrapper);
+  return { qpdf: existsSync(pdfServerCfg.qpdf), office: existsSync(pdfServerCfg.soffice) && wrapperOk };
+}
+
+/** Tiny FIFO semaphore (one per engine). */
+function lane(concurrency: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return {
+    get size() {
+      return active + waiting.length;
+    },
+    async run<T>(job: () => Promise<T>): Promise<T> {
+      if (active + waiting.length >= concurrency + pdfServerCfg.maxQueue) {
+        throw new PdfServerError(503, "PDF_BUSY", "The converter is busy right now. Please try again in a minute.");
+      }
+      if (active >= concurrency) await new Promise<void>((r) => waiting.push(r));
+      active++;
+      try {
+        return await job();
+      } finally {
+        active--;
+        waiting.shift()?.();
+      }
+    },
+  };
+}
+const officeLane = lane(1);
+const qpdfLane = lane(2);
+
+export async function newJobDir(): Promise<string> {
+  await fs.mkdir(pdfServerCfg.workDir, { recursive: true, mode: 0o711 });
+  const dir = path.join(pdfServerCfg.workDir, `j${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`);
+  await fs.mkdir(dir, { mode: 0o700 });
+  return dir;
+}
+
+export async function removeJobDir(dir: string) {
+  if (!dir.startsWith(pdfServerCfg.workDir)) return;
+  await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+}
+
+function run(cmd: string, args: string[], timeoutMs: number, cwd?: string): Promise<{ code: number | null; out: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", HOME: cwd || os.tmpdir() } });
+    let out = "";
+    const add = (b: Buffer) => {
+      if (out.length < 8000) out += b.toString("utf8");
+    };
+    child.stdout.on("data", add);
+    child.stderr.on("data", add);
+    const t = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.on("error", (e) => {
+      clearTimeout(t);
+      reject(e);
+    });
+    child.on("close", (code) => {
+      clearTimeout(t);
+      resolve({ code, out });
+    });
+  });
+}
+
+async function writePrivate(file: string, text: string) {
+  await fs.writeFile(file, text, { mode: 0o600 });
+}
+
+const PDF_MAGIC = (b: Buffer) => b.subarray(0, 1024).includes(Buffer.from("%PDF-"));
+
+export async function sniff(file: string): Promise<Buffer> {
+  const fh = await fs.open(file, "r");
+  try {
+    const buf = Buffer.alloc(2048);
+    const { bytesRead } = await fh.read(buf, 0, 2048, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+// ---------------------------------------------------------------- qpdf
+
+async function qpdf(dir: string, args: string[]): Promise<{ code: number | null; out: string }> {
+  return qpdfLane.run(() => run(pdfServerCfg.qpdf, args, pdfServerCfg.qpdfTimeoutMs, dir));
+}
+
+const okQpdf = (code: number | null) => code === 0 || code === 3; // 3 = success with warnings
+
+export async function repairPdf(dir: string, input: string): Promise<string> {
+  const head = await sniff(input);
+  if (!PDF_MAGIC(head)) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF, so it cannot be repaired.");
+  const out = path.join(dir, "out.pdf");
+  let r = await qpdf(dir, ["--warning-exit-0", "--object-streams=generate", "--", input, out]);
+  if (!okQpdf(r.code) && /password|encrypt/i.test(r.out)) throw new PdfServerError(422, "ENCRYPTED", "This PDF is password-protected. Unlock it first, then repair it.");
+  if (!okQpdf(r.code)) {
+    // Second try: rebuild without object streams (helps with broken streams).
+    r = await qpdf(dir, ["--warning-exit-0", "--decode-level=generalized", "--object-streams=disable", "--", input, out]);
+  }
+  if (!okQpdf(r.code) || !existsSync(out)) throw new PdfServerError(422, "REPAIR_FAILED", "This PDF is damaged beyond repair.");
+  return out;
+}
+
+export type ProtectOptions = { password: string; ownerPassword?: string; allowPrint: boolean; allowCopy: boolean; allowEdit: boolean };
+
+export async function protectPdf(dir: string, input: string, o: ProtectOptions): Promise<string> {
+  if (!PDF_MAGIC(await sniff(input))) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF.");
+  const out = path.join(dir, "out.pdf");
+  const owner = o.ownerPassword || randomBytes(18).toString("base64url");
+  const args = [
+    "--encrypt",
+    `--user-password=${o.password}`,
+    `--owner-password=${owner}`,
+    "--bits=256",
+    `--print=${o.allowPrint ? "full" : "none"}`,
+    `--extract=${o.allowCopy ? "y" : "n"}`,
+    `--modify=${o.allowEdit ? "all" : "none"}`,
+    "--",
+    input,
+    out,
+  ];
+  // @argfile: one argument per line, so the password never shows up in `ps`.
+  const argFile = path.join(dir, "args.txt");
+  if (args.some((a) => /[\r\n]/.test(a))) throw new PdfServerError(400, "BAD_PASSWORD", "Passwords cannot contain line breaks.");
+  await writePrivate(argFile, args.join("\n"));
+  const r = await qpdf(dir, [`@${argFile}`]);
+  await fs.rm(argFile, { force: true });
+  if (!okQpdf(r.code) && /password|encrypt/i.test(r.out)) throw new PdfServerError(422, "ENCRYPTED", "This PDF already has a password. Unlock it first.");
+  if (!okQpdf(r.code) || !existsSync(out)) throw new PdfServerError(422, "PROTECT_FAILED", "This PDF could not be protected. It may be damaged; try Repair PDF first.");
+  return out;
+}
+
+export async function unlockPdf(dir: string, input: string, password: string): Promise<{ file: string; wasLocked: boolean }> {
+  if (!PDF_MAGIC(await sniff(input))) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF.");
+  const check = await qpdf(dir, ["--is-encrypted", input]);
+  const wasLocked = check.code === 0;
+  const out = path.join(dir, "out.pdf");
+  const pwFile = path.join(dir, "pw.txt");
+  await writePrivate(pwFile, password);
+  const r = await qpdf(dir, [`--password-file=${pwFile}`, "--decrypt", "--warning-exit-0", "--", input, out]);
+  await fs.rm(pwFile, { force: true });
+  if (!okQpdf(r.code)) {
+    if (/invalid password/i.test(r.out)) throw new PdfServerError(400, "WRONG_PASSWORD", password ? "That password is not correct." : "This PDF needs its password to open. Type it and try again.");
+    throw new PdfServerError(422, "UNLOCK_FAILED", "This PDF could not be unlocked.");
+  }
+  return { file: out, wasLocked };
+}
+
+// ---------------------------------------------------------------- LibreOffice
+
+export const OFFICE_EXT: Record<"word-to-pdf" | "excel-to-pdf", string[]> = {
+  "word-to-pdf": ["doc", "docx", "odt", "rtf", "txt"],
+  "excel-to-pdf": ["xls", "xlsx", "ods", "csv"],
+};
+
+/** Checks the file really is what its extension says (ZIP / OLE / RTF / text). */
+export function officeMagicOk(ext: string, head: Buffer): boolean {
+  const zip = head[0] === 0x50 && head[1] === 0x4b;
+  const ole = head.subarray(0, 4).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0]));
+  if (["docx", "xlsx", "odt", "ods"].includes(ext)) return zip;
+  if (["doc", "xls"].includes(ext)) return ole;
+  if (ext === "rtf") return head.subarray(0, 5).toString("latin1") === "{\\rtf";
+  if (ext === "txt" || ext === "csv") return !head.includes(0);
+  return false;
+}
+
+export async function officeToPdf(dir: string, input: string): Promise<string> {
+  const outDir = path.join(dir, "out");
+  await fs.mkdir(outDir, { mode: 0o700 });
+  const w = pdfServerCfg.officeWrapper;
+  const r = await officeLane.run(() =>
+    w
+      ? run("/usr/bin/sudo", ["-n", w, dir, path.basename(input)], pdfServerCfg.officeTimeoutMs + 10_000)
+      : run(
+          pdfServerCfg.soffice,
+          ["--headless", "--norestore", "--nolockcheck", "--nodefault", `-env:UserInstallation=file://${path.join(dir, "profile")}`, "--convert-to", "pdf", "--outdir", outDir, input],
+          pdfServerCfg.officeTimeoutMs,
+          dir
+        )
+  );
+  const out = path.join(outDir, `${path.parse(input).name}.pdf`);
+  if (!existsSync(out)) {
+    if (/timed out|timeout|RuntimeMaxSec|Killed/i.test(r.out) || r.code === 137) throw new PdfServerError(422, "CONVERT_TIMEOUT", "This file took too long to convert. Try a smaller file.");
+    if (/password/i.test(r.out)) throw new PdfServerError(422, "ENCRYPTED", "This file is password-protected. Remove the password in Office first.");
+    throw new PdfServerError(422, "CONVERT_FAILED", "This file could not be converted. It may be damaged or password-protected.");
+  }
+  return out;
+}
+
+export function busyLanes() {
+  return { office: officeLane.size, qpdf: qpdfLane.size };
+}

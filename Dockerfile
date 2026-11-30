@@ -68,14 +68,21 @@ FROM ${NODE_IMAGE} AS runtime
 # ffmpeg: decode/encode + RNNoise/afftdn fallbacks; chromium + fonts: PDF export (puppeteer);
 # python3: interpreter the venv links to; git: DeepFilterNet's logger shells out to it;
 # openssl: prisma engines; tini: PID 1 / signal handling.
+# PDF tools (Batch C): qpdf = Repair / Protect / Unlock; LibreOffice headless (core + writer + calc, no
+# recommends, ~350 MB) = Word / Excel to PDF; liberation2 / carlito / caladea = metric-compatible
+# replacements for Arial/Times, Calibri and Cambria so Office layouts keep their line breaks.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ffmpeg python3 chromium fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
+      qpdf libreoffice-core libreoffice-writer libreoffice-calc \
+      fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
       git openssl ca-certificates tini \
  && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production \
     API_PORT=4000 \
+    PDF_OFFICE_WRAPPER= \
+    PDF_WORK_DIR=/app/tmp/pdf \
     UPLOAD_DIR=/app/uploads \
     AUDIO_TMP_DIR=/app/tmp/audio \
     AUDIO_PYTHON=/opt/venv/bin/python \

@@ -13,25 +13,25 @@ export const PDF_TOOL_DEFS: PdfToolDef[] = [
   { id: "remove-pages", title: "Remove pages", kind: "browser", multi: false, live: true },
   { id: "extract-pages", title: "Extract pages", kind: "browser", multi: false, live: true },
   { id: "organize", title: "Organize PDF", kind: "browser", multi: false, live: true },
-  { id: "scan", title: "Scan to PDF", kind: "browser", multi: true, live: false },
-  { id: "repair", title: "Repair PDF", kind: "server", multi: false, live: false },
+  { id: "scan", title: "Scan to PDF", kind: "browser", multi: true, live: true },
+  { id: "repair", title: "Repair PDF", kind: "server", multi: false, live: true },
   { id: "jpg-to-pdf", title: "JPG to PDF", kind: "browser", multi: true, live: true },
-  { id: "word-to-pdf", title: "Word to PDF", kind: "server", multi: false, live: false },
-  { id: "excel-to-pdf", title: "Excel to PDF", kind: "server", multi: false, live: false },
+  { id: "word-to-pdf", title: "Word to PDF", kind: "server", multi: false, live: true },
+  { id: "excel-to-pdf", title: "Excel to PDF", kind: "server", multi: false, live: true },
   { id: "pdf-to-jpg", title: "PDF to JPG", kind: "browser", multi: false, live: true },
-  { id: "pdf-to-word", title: "PDF to Word", kind: "server", multi: false, live: false },
-  { id: "pdf-to-powerpoint", title: "PDF to PowerPoint", kind: "server", multi: false, live: false },
-  { id: "pdf-to-excel", title: "PDF to Excel", kind: "server", multi: false, live: false },
+  { id: "pdf-to-word", title: "PDF to Word", kind: "browser", multi: false, live: true },
+  { id: "pdf-to-powerpoint", title: "PDF to PowerPoint", kind: "browser", multi: false, live: true },
+  { id: "pdf-to-excel", title: "PDF to Excel", kind: "browser", multi: false, live: true },
   { id: "rotate", title: "Rotate PDF", kind: "browser", multi: false, live: true },
   { id: "page-numbers", title: "Add page numbers", kind: "browser", multi: false, live: true },
   { id: "watermark", title: "Add watermark", kind: "browser", multi: false, live: true },
   { id: "crop", title: "Crop PDF", kind: "browser", multi: false, live: true },
-  { id: "pdf-editor", title: "Edit PDF", kind: "browser", multi: false, live: false },
-  { id: "forms", title: "PDF Forms", kind: "browser", multi: false, live: false },
-  { id: "unlock", title: "Unlock PDF", kind: "server", multi: false, live: false },
-  { id: "protect", title: "Protect PDF", kind: "server", multi: false, live: false },
-  { id: "sign", title: "Sign PDF", kind: "browser", multi: false, live: false },
-  { id: "compare", title: "Compare PDF", kind: "browser", multi: true, live: false },
+  { id: "pdf-editor", title: "Edit PDF", kind: "browser", multi: false, live: true },
+  { id: "forms", title: "PDF Forms", kind: "browser", multi: false, live: true },
+  { id: "unlock", title: "Unlock PDF", kind: "server", multi: false, live: true },
+  { id: "protect", title: "Protect PDF", kind: "server", multi: false, live: true },
+  { id: "sign", title: "Sign PDF", kind: "browser", multi: false, live: true },
+  { id: "compare", title: "Compare PDF", kind: "browser", multi: true, live: true },
 ];
 
 export const PDF_TOOL_IDS = new Set(PDF_TOOL_DEFS.map((t) => t.id));
@@ -48,8 +48,8 @@ function defaultFor(t: PdfToolDef): PdfToolSetting {
   if (t.kind === "server") {
     return { enabled: true, free: { maxMb: 10, maxFiles: 1, perHour: 3 }, pro: { maxMb: 50, maxFiles: t.multi ? 5 : 1, perHour: 30 } };
   }
-  const freeFiles = t.id === "jpg-to-pdf" ? 20 : t.id === "merge" ? 10 : t.multi ? 5 : 1;
-  const proFiles = t.id === "jpg-to-pdf" ? 100 : t.id === "merge" ? 50 : t.multi ? 20 : 1;
+  const freeFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 20 : t.id === "merge" ? 10 : t.multi ? 5 : 1;
+  const proFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 100 : t.id === "merge" ? 50 : t.multi ? 20 : 1;
   return { enabled: true, free: { maxMb: 25, maxFiles: freeFiles, perHour: 10 }, pro: { maxMb: 100, maxFiles: proFiles, perHour: 200 } };
 }
 
