@@ -68,3 +68,21 @@ test("pdf tools: Edit Text is Free by default; the admin switch makes it Pro-onl
   assert.equal(!h.ok && h.reason, "hourly");
   assert.equal(normalizePdfToolSettings({ features: { editTextProOnly: "yes" } }).features.editTextProOnly, false, "bad value -> default");
 });
+
+test("BUG-1753: Pro takes at most 20 files per task; Free limits unchanged", () => {
+  const d = defaultPdfToolSettings();
+  for (const id of ["merge", "jpg-to-pdf", "scan", "rotate", "page-numbers", "watermark"]) assert.equal(d.tools[id].pro.maxFiles, 20, id);
+  assert.equal(d.tools.compare.pro.maxFiles, 2);
+  assert.equal(d.tools.merge.free.maxFiles, 10);
+  assert.equal(d.tools["jpg-to-pdf"].free.maxFiles, 20);
+  assert.equal(d.tools.rotate.free.maxFiles, 1);
+  // an old stored value over the cap is lowered; a lower admin value is kept
+  const v = normalizePdfToolSettings({ tools: { merge: { enabled: true, free: { maxMb: 25, maxFiles: 10, perHour: 10 }, pro: { maxMb: 100, maxFiles: 50, perHour: 200 } }, rotate: { enabled: true, free: { maxMb: 25, maxFiles: 1, perHour: 10 }, pro: { maxMb: 100, maxFiles: 10, perHour: 200 } } } });
+  assert.equal(v.tools.merge.pro.maxFiles, 20);
+  assert.equal(v.tools.rotate.pro.maxFiles, 10);
+  const MBs = Array.from({ length: 21 }, () => 1024);
+  const r = checkPdfTask(v, "pro", "merge", MBs, 0);
+  assert.equal(r.ok, false);
+  assert.match((r as { message: string }).message, /up to 20 files per task/);
+  assert.equal(checkPdfTask(v, "pro", "merge", MBs.slice(0, 20), 0).ok, true);
+});

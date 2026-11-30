@@ -11,7 +11,7 @@ import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
 import { OFFICE_EXT, PDF_PASSWORD_MAX, PdfServerError, pdfPasswordTooLong, checkOutput, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
 import { PdfSignError, signPdfDigital, userCertificate } from "../lib/pdfSign";
-import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, PDF_TOOL_FEATURES, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
+import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, PDF_TOOL_FEATURES, PRO_MAX_FILES, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
 
 const HOUR = 3_600_000;
 
@@ -92,6 +92,23 @@ const usageSchema = z.object({
  * server-side and records the task. A blocked task returns code PDF_LIMIT + upgrade hint.
  */
 export async function pdfToolRoutes(app: FastifyInstance) {
+  // BUG-1754: plan limits and on/off states are never cached by browsers or proxies
+  app.addHook("onSend", async (_request, reply, payload) => {
+    if (!reply.getHeader("cache-control")) reply.header("Cache-Control", "no-store");
+    return payload;
+  });
+
+  /**
+   * BUG-1517: public on/off state of every tool (no sign-in), for the static /tools pages and the
+   * tool screens. The run routes refuse a switched-off tool on their own (PDF_TOOL_UNAVAILABLE).
+   */
+  app.get("/pdf-tools/status", async () => {
+    const settings = await getPdfToolSettings();
+    return {
+      tools: Object.fromEntries(PDF_TOOL_DEFS.map((t) => [t.id, { live: t.live, enabled: Boolean(settings.tools[t.id]?.enabled) }])),
+    };
+  });
+
   app.get("/pdf-tools/limits", { preHandler: [app.authenticate] }, async (request) => {
     const userId = request.user.userId;
     const [settings, plan] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role)]);
@@ -370,6 +387,11 @@ const settingsSchema = z.object({
 /** Admin Settings > PDF Tools limits (mounted under /admin; read = console access, write = System). */
 export async function adminPdfToolRoutes(app: FastifyInstance) {
   app.addHook("onRequest", adminGuard(app));
+  // BUG-1754: the admin view always shows what is saved (no cached GET after a save)
+  app.addHook("onSend", async (_request, reply, payload) => {
+    if (!reply.getHeader("cache-control")) reply.header("Cache-Control", "no-store");
+    return payload;
+  });
 
   async function usage24h() {
     const rows = await prisma.pdfToolEvent.groupBy({
@@ -394,6 +416,9 @@ export async function adminPdfToolRoutes(app: FastifyInstance) {
     }
     const unknown = Object.keys(parsed.data.tools).filter((id) => !PDF_TOOL_DEFS.some((t) => t.id === id));
     if (unknown.length) return reply.code(400).send({ error: `Unknown tool: ${unknown[0]}` });
+    // BUG-1753: Pro files per task is capped (the owner's decision); say so instead of lowering it silently
+    const over = Object.entries(parsed.data.tools).find(([id, t]) => PDF_TOOL_DEFS.find((d) => d.id === id)?.multi && t.pro.maxFiles > PRO_MAX_FILES);
+    if (over) return reply.code(400).send({ error: `${PDF_TOOL_DEFS.find((d) => d.id === over[0])?.title}: Pro files per task can be at most ${PRO_MAX_FILES}.` });
     const before = await getPdfToolSettings(true);
     const settings = await savePdfToolSettings({ tools: { ...before.tools, ...parsed.data.tools }, features: { ...before.features, ...(parsed.data.features ?? {}) } });
     const changed = Object.keys(parsed.data.tools).filter((id) => JSON.stringify(before.tools[id]) !== JSON.stringify(settings.tools[id]));

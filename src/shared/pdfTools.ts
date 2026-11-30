@@ -52,6 +52,8 @@ export const PDF_TOOL_FEATURES = ["edit-text"] as const;
 export type PdfToolFeature = (typeof PDF_TOOL_FEATURES)[number];
 
 export const PDF_LIMIT_BOUNDS = { maxMb: [1, 500], maxFiles: [1, 500], perHour: [0, 10000] } as const;
+/** BUG-1753 (owner): Pro takes at most 20 files per task in every multi-file tool (Merge, JPG to PDF, batch ...). */
+export const PRO_MAX_FILES = 20;
 
 function defaultFor(t: PdfToolDef): PdfToolSetting {
   // Browser tools cost us no server CPU, so Free is generous (iLovePDF Basic style: smaller files, fewer per task).
@@ -61,7 +63,7 @@ function defaultFor(t: PdfToolDef): PdfToolSetting {
   // BUG-1685: batch (same settings for several PDFs) is a Pro feature by default for these tools
   const batchOnly = BATCH_TOOLS.has(t.id);
   const freeFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 20 : t.id === "merge" ? 10 : batchOnly ? 1 : t.multi ? 5 : 1;
-  const proFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 100 : t.id === "merge" ? 50 : batchOnly ? 10 : t.multi ? 20 : 1;
+  const proFiles = t.id === "compare" ? 2 : t.multi ? PRO_MAX_FILES : 1;
   return { enabled: true, free: { maxMb: 25, maxFiles: freeFiles, perHour: 10 }, pro: { maxMb: 100, maxFiles: proFiles, perHour: 200 } };
 }
 
@@ -73,11 +75,12 @@ function clampInt(v: unknown, [min, max]: readonly [number, number], fallback: n
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : fallback;
 }
 
-function normLimit(raw: unknown, d: PdfPlanLimit, multi: boolean): PdfPlanLimit {
+function normLimit(raw: unknown, d: PdfPlanLimit, multi: boolean, filesCap = Infinity): PdfPlanLimit {
   const o = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   return {
     maxMb: clampInt(o.maxMb, PDF_LIMIT_BOUNDS.maxMb, d.maxMb),
-    maxFiles: multi ? clampInt(o.maxFiles, PDF_LIMIT_BOUNDS.maxFiles, d.maxFiles) : 1,
+    // BUG-1753: a stored Pro value over the cap (e.g. an old 50 for Merge) is lowered to the cap
+    maxFiles: multi ? Math.min(filesCap, clampInt(o.maxFiles, PDF_LIMIT_BOUNDS.maxFiles, d.maxFiles)) : 1,
     perHour: clampInt(o.perHour, PDF_LIMIT_BOUNDS.perHour, d.perHour),
   };
 }
@@ -95,7 +98,7 @@ export function normalizePdfToolSettings(raw: unknown): PdfToolSettings {
     out.tools[t.id] = {
       enabled: typeof r.enabled === "boolean" ? r.enabled : def.enabled,
       free: normLimit(r.free, def.free, t.multi),
-      pro: normLimit(r.pro, def.pro, t.multi),
+      pro: normLimit(r.pro, def.pro, t.multi, PRO_MAX_FILES),
     };
   }
   return out;

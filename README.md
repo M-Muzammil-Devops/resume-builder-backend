@@ -387,6 +387,13 @@ echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-rb-swap.conf && sudo sysctl 
 - **nginx upload buffering (BUG-1626):** the server-wide `client_max_body_size` is 2 MB (the API's JSON limit is 1 MiB). Only the upload locations (`/rb-api/audio/` 110 MB, `/rb-api/pdf-tools/run/` and `/rb-api/pdf-tools/sign/` 101 MB, `/rb-api/admin/` 80 MB) accept large bodies, and they stream them to the API (`proxy_request_buffering off`), so an unauthenticated upload gets the API's 401 without nginx storing it first. On an existing host apply the same change by hand (back up the site file, `nginx -t`, reload).
 - **Validation messages (BUG-1630):** `src/lib/zodMessages.ts` sets a global zod error map, so default messages stay short ("Required", "Must be at least 8 characters", "Enter a valid email"); custom messages are unchanged and values are never echoed (`src/lib/zodMessages.test.ts`).
 
+## Fix batch R19 (QA run 20)
+
+- **Switched-off tools (BUG-1517):** `GET /pdf-tools/status` (no sign-in) returns `{ tools: { <id>: { live, enabled } } }` for the public pages. `POST /pdf-tools/usage` and `POST /pdf-tools/run/:tool` already refuse a switched-off tool (403 `PDF_TOOL_UNAVAILABLE`, also for admins).
+- **No cached settings (BUG-1754):** every `/pdf-tools/*` and `/admin/settings/pdf-tools` answer is `Cache-Control: no-store` (unless the route sets its own); a save clears the server cache and returns the saved state.
+- **Pro files per task (BUG-1753, owner):** `PRO_MAX_FILES = 20` in `src/shared/pdfTools.ts`. Pro defaults are 20 for every multi-file tool (Compare 2); a stored Pro value above 20 (e.g. an old Merge 50) is read as 20; `PUT /admin/settings/pdf-tools` refuses more than 20 with "<tool>: Pro files per task can be at most 20." Free limits are unchanged.
+- **Slow large uploads (BUG-1752):** measured on 2026-12-01: qpdf repair of a 40 MB file takes 1.3 s on EC2 (0.9 s locally) and the whole request 1.1 s locally; over the public URL a 12 MB upload took 4 s with HTTP/1.1 but 99 s with HTTP/2. Cause: with `proxy_request_buffering off`, nginx's HTTP/2 upload window per request is `client_body_buffer_size` (16k default). Proposed fix (NOT in this repo or on the server; needs the owner's OK): `client_body_buffer_size 1m` in the four unbuffered upload locations (audio, pdf-tools/run, pdf-tools/sign, admin). R19 itself only adds upload / download progress with an ETA in the app.
+
 ## Fix batch R18 (QA run 18)
 
 - **BUG-1733:** Protect passwords are limited to 127 UTF-8 bytes (`pdfPasswordTooLong`, AES-256 R6); longer ones get 400 `BAD_PASSWORD`.
