@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { PDFDocument, StandardFonts } from "pdf-lib";
-import { PdfSignError, signCfg, signPdfDigital, userCertificate } from "./pdfSign";
+import { PdfSignError, deleteSigningKeys, hasDigitalSignature, signCfg, signPdfDigital, sweepSigningKeys, userCertificate } from "./pdfSign";
 
 const tmp = path.join(os.tmpdir(), `rb-sign-test-${process.pid}`);
 signCfg.dir = path.join(tmp, "keys");
@@ -55,4 +55,30 @@ test("BUG-1665: self-signed PAdES signature, keys 0600 outside the repo, owner-s
 test("BUG-1665: bad input and bad ids are refused", async () => {
   await assert.rejects(signPdfDigital("user_abc123", { name: "x", email: "x@y.z" }, Buffer.from("hello"), {}), (e: unknown) => e instanceof PdfSignError && e.code === "NOT_PDF");
   await assert.rejects(signPdfDigital("../../etc/passwd", { name: "x", email: "x@y.z" }, await samplePdf(), {}), (e: unknown) => e instanceof PdfSignError && e.code === "BAD_USER");
+});
+
+test("BUG-1734: an already-signed PDF is refused (signing again would break the first signature)", async () => {
+  const who = { name: "Test User", email: "test@example.com" };
+  const plain = await samplePdf();
+  assert.equal(hasDigitalSignature(plain), false);
+  const once = await signPdfDigital("user_abc123", who, plain, {});
+  assert.equal(hasDigitalSignature(once), true);
+  await assert.rejects(signPdfDigital("user_abc123", who, once, {}), (e: unknown) => e instanceof PdfSignError && e.code === "ALREADY_SIGNED" && e.status === 409);
+});
+
+test("BUG-1736: signing keys are deleted with the account, and swept for deleted accounts", async () => {
+  const who = { name: "Gone User", email: "gone@example.com" };
+  await userCertificate("user_gone01", who);
+  await userCertificate("user_keep01", who);
+  const has = async (id: string) => (await fs.readdir(signCfg.dir)).filter((f) => f.startsWith(id + ".")).length;
+  assert.equal(await has("user_gone01"), 2);
+  await deleteSigningKeys("user_gone01");
+  assert.equal(await has("user_gone01"), 0);
+  await deleteSigningKeys("user_gone01"); // missing files are fine
+  await deleteSigningKeys("../../etc/passwd"); // bad ids are ignored
+  await userCertificate("user_gone02", who);
+  const n = await sweepSigningKeys(async (ids) => new Set(ids.filter((i) => i !== "user_gone02")));
+  assert.equal(n, 1);
+  assert.equal(await has("user_gone02"), 0);
+  assert.equal(await has("user_keep01"), 2);
 });

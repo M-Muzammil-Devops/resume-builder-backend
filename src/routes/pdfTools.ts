@@ -9,7 +9,7 @@ import { adminGuard } from "../lib/adminAuth";
 import { auditAdmin } from "../lib/adminAudit";
 import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
-import { OFFICE_EXT, PDF_PASSWORD_MAX, PdfServerError, checkOutput, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
+import { OFFICE_EXT, PDF_PASSWORD_MAX, PdfServerError, pdfPasswordTooLong, checkOutput, newJobDir, officeMagicOk, officeToPdf, protectPdf, removeJobDir, repairPdf, serverToolsReady, sniff, unlockPdf } from "../lib/pdfServer";
 import { PdfSignError, signPdfDigital, userCertificate } from "../lib/pdfSign";
 import { PDF_LIMIT_BOUNDS, PDF_TOOL_DEFS, PDF_TOOL_FEATURES, checkPdfTask, type PdfPlan } from "../shared/pdfTools";
 
@@ -76,6 +76,8 @@ async function reserveTask(userId: string, tool: string, since: Date, check: (us
 }
 
 const FAILED = ":failed";
+/** BUG-1735: event name for a digital signature (own hourly count, same limit as Sign PDF). */
+const DIGITAL_SIGN = "sign:digital";
 const FAILED_PER_HOUR = 5;
 
 const usageSchema = z.object({
@@ -173,7 +175,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
   /**
    * BUG-1665: certificate-based signature (self-signed, PAdES) for a PDF the user just signed in
    * Sign PDF. Runs on the server with the caller's OWN key only; the visual signing in the browser
-   * already counted the Sign task, so this does not count again (it is rate-limited instead).
+   * already counted the Sign task; BUG-1735: the digital signature is counted too ("sign:digital", the Sign hourly limit).
    * The upload is kept in memory only (Sign PDF's size limit) and never stored.
    */
   app.post("/pdf-tools/sign/digital", { preHandler: [app.authenticate] }, async (request, reply) => {
@@ -185,19 +187,34 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     const st = settings.tools.sign;
     if (!st?.enabled && plan !== "admin") return reply.code(403).send({ error: "Sign PDF is switched off right now.", code: "PDF_TOOL_DISABLED" });
     const maxMb = plan === "admin" ? 100 : (plan === "pro" ? st.pro : st.free).maxMb;
+    // BUG-1735: each digital signature counts as a task ("sign:digital") with the Sign tool's hourly limit,
+    // reserved before the upload is read; a signature that fails gives its slot back.
+    const perHour = plan === "admin" ? 0 : (plan === "pro" ? st.pro : st.free).perHour;
+    const since = new Date(Date.now() - HOUR);
+    const r = await reserveTask(userId, DIGITAL_SIGN, since, (used) => (perHour && used >= perHour ? { ok: false as const, reason: "hourly" as const, limit: perHour, message: `Your ${plan === "pro" ? "Pro" : "Free"} plan allows ${perHour} digital signatures per hour.` } : { ok: true as const }) as ReturnType<typeof checkPdfTask>, { files: 1, bytes: 0 });
+    if (!r.check.ok) return sendBlocked(reply, r.check as Blocked, plan, userId, DIGITAL_SIGN, since);
+    const giveBack = () => (r.eventId ? prisma.pdfToolEvent.delete({ where: { id: r.eventId } }).catch(() => undefined) : undefined);
     let pdf: Buffer | null = null;
     const fields: Record<string, string> = {};
     for await (const part of request.parts({ limits: { fileSize: maxMb * 1024 * 1024 + 1, files: 1, fields: 4, fieldSize: 200 } })) {
       if (part.type === "file") {
         pdf = await part.toBuffer().catch(() => null);
-        if (!pdf || part.file.truncated) return reply.code(413).send({ error: `The file is larger than ${maxMb} MB.`, code: "PDF_LIMIT", reason: "file_size" });
+        if (!pdf || part.file.truncated) {
+          await giveBack();
+          return reply.code(413).send({ error: `The file is larger than ${maxMb} MB.`, code: "PDF_LIMIT", reason: "file_size" });
+        }
       } else fields[part.fieldname] = String(part.value ?? "").slice(0, 200);
     }
-    if (!pdf?.length) return reply.code(400).send({ error: "Choose a file to upload.", code: "NO_FILE" });
+    if (!pdf?.length) {
+      await giveBack();
+      return reply.code(400).send({ error: "Choose a file to upload.", code: "NO_FILE" });
+    }
     try {
       const out = await signPdfDigital(userId, { name: user.name || user.email, email: user.email }, pdf, { reason: fields.reason, location: fields.location });
+      if (r.eventId) await prisma.pdfToolEvent.update({ where: { id: r.eventId }, data: { bytes: Math.min(2_000_000_000, pdf.length) } }).catch(() => undefined);
       return reply.header("Content-Type", "application/pdf").header("Cache-Control", "no-store").send(out);
     } catch (err) {
+      await giveBack();
       if (err instanceof PdfSignError) return reply.code(err.status).send({ error: err.message, code: err.code });
       request.log.error({ err: String(err).slice(0, 200) }, "digital sign failed");
       return reply.code(500).send({ error: "The PDF could not be signed. Try again.", code: "SIGN_FAILED" });
@@ -286,7 +303,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       else if (def.id === "protect") {
         const password = fields.password ?? "";
         if (password.length < 4) throw new PdfServerError(400, "BAD_PASSWORD", "Use a password with at least 4 characters.");
-        if (password.length > PDF_PASSWORD_MAX || (fields.ownerPassword ?? "").length > PDF_PASSWORD_MAX) throw new PdfServerError(400, "BAD_PASSWORD", `Use a password with at most ${PDF_PASSWORD_MAX} characters.`);
+        if (pdfPasswordTooLong(password) || pdfPasswordTooLong(fields.ownerPassword ?? "")) throw new PdfServerError(400, "BAD_PASSWORD", `Use a shorter password: at most ${PDF_PASSWORD_MAX} bytes (${PDF_PASSWORD_MAX} English characters, about 60 Urdu letters).`);
         if (fields.ownerPassword && fields.ownerPassword.length < 4) throw new PdfServerError(400, "BAD_PASSWORD", "Use a permissions password with at least 4 characters.");
         if (fields.ownerPassword && fields.ownerPassword === password) throw new PdfServerError(400, "BAD_PASSWORD", "The permissions password must be different from the open password.");
         out = await protectPdf(dir, input, {

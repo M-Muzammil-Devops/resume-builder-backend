@@ -1,5 +1,6 @@
 import { lookupIp } from "../lib/geoip";
 import type { FastifyInstance } from "fastify";
+import { deleteSigningKeys } from "../lib/pdfSign";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { adminGuard, adminOf } from "../lib/adminAuth";
@@ -323,6 +324,8 @@ export async function adminRoutes(app: FastifyInstance) {
         data: { status: "DELETED", deletedAt: new Date(), sessionEpoch: { increment: 1 } },
       });
     }
+    // BUG-1736: the signing key and certificate (name + email) go with the account (made again if it is restored).
+    await deleteSigningKeys(id).catch((err) => request.log.warn({ err: String(err).slice(0, 120) }, "signing key cleanup failed"));
     await cacheDel("admin:stats:v1");
     await auditAdmin(request, permanent === "true" ? "user.delete.permanent" : "user.delete", "user", id, { email: target.email, from: target.status });
     request.log.info({ deletedUserId: id, admin: admin.email, permanent: permanent === "true" }, "user deleted by admin");

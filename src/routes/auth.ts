@@ -25,6 +25,7 @@ import { resolvePublicAppUrl } from "../lib/publicUrl";
 import { joinUrl } from "../lib/urls";
 import { hasAdminAccess } from "../lib/adminAuth";
 import "../lib/zodMessages"; // BUG-1630
+import { deleteSigningKeys } from "../lib/pdfSign";
 
 const locationFields = {
   location: z.string().max(120).optional(),
@@ -561,6 +562,7 @@ export async function authRoutes(app: FastifyInstance) {
     }
     if (user.role === "admin") return reply.code(403).send({ error: "The admin account cannot be deleted here" });
     await prisma.user.delete({ where: { id: user.id } });
+    await deleteSigningKeys(user.id).catch((err) => request.log.warn({ err: String(err).slice(0, 120) }, "signing key cleanup failed")); // BUG-1736
     return { ok: true };
   });
 }

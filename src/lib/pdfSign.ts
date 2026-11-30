@@ -100,6 +100,38 @@ export async function userCertificate(userId: string, who: SignerInfo): Promise<
 }
 
 /** Sign a PDF (bytes) with the user's own self-signed certificate. */
+/** BUG-1734: a signed PDF has a signature dictionary with a /ByteRange (any signer, any tool). */
+export function hasDigitalSignature(pdf: Buffer): boolean {
+  return /\/ByteRange\s*\[/.test(pdf.toString("latin1"));
+}
+
+/** BUG-1736: removes the account's signing key and certificate (account deleted). Missing files are fine. */
+export async function deleteSigningKeys(userId: string): Promise<void> {
+  let id: string;
+  try {
+    id = safeId(userId);
+  } catch {
+    return;
+  }
+  await Promise.all([`${id}.key.pem`, `${id}.cert.pem`].map((f) => fs.rm(path.join(signCfg.dir, f), { force: true })));
+}
+
+/** BUG-1736: removes keys of accounts that no longer exist or were deleted (startup + daily). Returns how many accounts. */
+export async function sweepSigningKeys(isLive: (ids: string[]) => Promise<Set<string>>): Promise<number> {
+  let names: string[];
+  try {
+    names = await fs.readdir(signCfg.dir);
+  } catch {
+    return 0;
+  }
+  const ids = [...new Set(names.map((n) => /^([A-Za-z0-9_-]{6,64})\.(?:key|cert)\.pem$/.exec(n)?.[1]).filter((x): x is string => Boolean(x)))];
+  if (!ids.length) return 0;
+  const live = await isLive(ids);
+  const gone = ids.filter((id) => !live.has(id));
+  for (const id of gone) await deleteSigningKeys(id);
+  return gone.length;
+}
+
 export async function signPdfDigital(userId: string, who: SignerInfo, pdf: Buffer, o: { reason?: string; location?: string }): Promise<Buffer> {
   if (!/^(?:\xef\xbb\xbf)?[\s\0]{0,64}%PDF-/.test(pdf.subarray(0, 80).toString("latin1"))) throw new PdfSignError(422, "NOT_PDF", "This file is not a PDF.");
   let doc: PDFDocument;
@@ -110,6 +142,8 @@ export async function signPdfDigital(userId: string, who: SignerInfo, pdf: Buffe
     throw new PdfSignError(422, "BAD_PDF", "This PDF could not be read. It may be damaged; try Repair PDF first.");
   }
   if (doc.isEncrypted) throw new PdfSignError(422, "ENCRYPTED", "This PDF has a password. Unlock it first.");
+  // BUG-1734: saving the file again breaks a signature that is already in it (no incremental update yet).
+  if (hasDigitalSignature(pdf)) throw new PdfSignError(409, "ALREADY_SIGNED", "This PDF already has a digital signature. Signing it again would make that signature invalid, so it was not signed.");
   const { keyPem, certPem } = await userCert(userId, who);
   // in-memory PKCS#12 with a one-time passphrase (never stored)
   const pass = randomBytes(24).toString("base64url");

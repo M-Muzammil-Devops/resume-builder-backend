@@ -262,7 +262,9 @@ export async function repairPdf(dir: string, input: string): Promise<string> {
 
 /** BUG-1681: comments / forms / assembly can be allowed separately from other edits (default: follow allowEdit). */
 export type ProtectOptions = { password: string; ownerPassword?: string; allowPrint: boolean; allowCopy: boolean; allowEdit: boolean; allowComments?: boolean; allowForms?: boolean; allowAssemble?: boolean };
-export const PDF_PASSWORD_MAX = 128;
+/** BUG-1733: AES-256 (R6) uses at most 127 UTF-8 bytes of a password; a longer one makes a file nobody can open. */
+export const PDF_PASSWORD_MAX = 127;
+export const pdfPasswordTooLong = (pw: string) => Buffer.byteLength(pw, "utf8") > PDF_PASSWORD_MAX;
 
 export async function protectPdf(dir: string, input: string, o: ProtectOptions): Promise<string> {
   if (!PDF_MAGIC(await sniff(input))) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF.");

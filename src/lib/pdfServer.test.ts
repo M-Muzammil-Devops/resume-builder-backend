@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
-import { PdfServerError, checkOutput, newJobDir, officeMagicOk, pdfServerCfg, protectPdf, qpdfForTest, qpdfLimits, removeJobDir, repairPdf, sweepJobDirs, unlockPdf } from "./pdfServer";
+import { PDF_PASSWORD_MAX, PdfServerError, checkOutput, pdfPasswordTooLong, newJobDir, officeMagicOk, pdfServerCfg, protectPdf, qpdfForTest, qpdfLimits, removeJobDir, repairPdf, sweepJobDirs, unlockPdf } from "./pdfServer";
 import zlib from "node:zlib";
 import { PDFDocument, PDFName } from "pdf-lib";
 
@@ -157,6 +158,27 @@ test("BUG-1624 qpdf is capped (memory, output size, CPU)", { skip: !existsSync("
     await assert.rejects(checkOutput(path.join(dir, "out.pdf")), (e: unknown) => e instanceof PdfServerError && e.code === "PDF_TOO_COMPLEX");
   } finally {
     pdfServerCfg.outMaxMb = saved;
+    await removeJobDir(dir);
+  }
+});
+
+test("BUG-1733: passwords are limited to 127 UTF-8 bytes (AES-256 R6), and a 127-byte password opens", { skip: !hasQpdf && "qpdf not installed" }, async () => {
+  assert.equal(PDF_PASSWORD_MAX, 127);
+  assert.equal(pdfPasswordTooLong("Q".repeat(127)), false);
+  assert.equal(pdfPasswordTooLong("Q".repeat(127) + "!"), true);
+  assert.equal(pdfPasswordTooLong("پ".repeat(63)), false); // 126 bytes
+  assert.equal(pdfPasswordTooLong("پ".repeat(64)), true); // 128 bytes
+  const dir = await newJobDir();
+  try {
+    const d = await PDFDocument.create();
+    d.addPage([200, 200]);
+    const input = path.join(dir, "in.pdf");
+    await fs.writeFile(input, await d.save());
+    const pw = "Q".repeat(126) + "!";
+    const out = await protectPdf(dir, input, { password: pw, allowPrint: true, allowCopy: true, allowEdit: true });
+    const r = spawnSync("qpdf", ["--password=" + pw, "--check", out]);
+    assert.equal(r.status, 0, r.stdout.toString() + r.stderr.toString());
+  } finally {
     await removeJobDir(dir);
   }
 });

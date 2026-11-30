@@ -37,6 +37,7 @@ import { versionRoutes } from "./routes/version";
 import { countRequest, startRequestStats, stopRequestStats } from "./lib/requestStats";
 import { AudioService } from "./lib/audio/service";
 import { loadAudioConfig } from "./lib/audio/config";
+import { sweepSigningKeys } from "./lib/pdfSign";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -210,6 +211,15 @@ async function main() {
   // BUG-1625: remove PDF job folders left by a crash, restart or timeout.
   const stopSweeper = startJobSweeper(app.log);
   app.addHook("onClose", async () => stopSweeper());
+  // BUG-1736: signing keys of deleted accounts (also those deleted before this fix): at startup, then daily.
+  const sweepKeys = () =>
+    sweepSigningKeys(async (ids) => new Set((await prisma.user.findMany({ where: { id: { in: ids }, status: { not: "DELETED" } }, select: { id: true } })).map((u) => u.id)))
+      .then((n) => n && app.log.info({ accounts: n }, "removed signing keys of deleted accounts"))
+      .catch((err) => app.log.warn({ err: String(err).slice(0, 120) }, "signing key sweep failed"));
+  void sweepKeys();
+  const keyTimer = setInterval(() => void sweepKeys(), 24 * 3600_000);
+  keyTimer.unref();
+  app.addHook("onClose", async () => clearInterval(keyTimer));
 
   await app.listen({ port: env.apiPort, host: "0.0.0.0" });
   app.log.info(
