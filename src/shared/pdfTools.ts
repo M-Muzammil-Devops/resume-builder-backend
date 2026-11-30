@@ -22,9 +22,9 @@ export const PDF_TOOL_DEFS: PdfToolDef[] = [
   { id: "pdf-to-word", title: "PDF to Word", kind: "browser", multi: false, live: true },
   { id: "pdf-to-powerpoint", title: "PDF to PowerPoint", kind: "browser", multi: false, live: true },
   { id: "pdf-to-excel", title: "PDF to Excel", kind: "browser", multi: false, live: true },
-  { id: "rotate", title: "Rotate PDF", kind: "browser", multi: false, live: true },
-  { id: "page-numbers", title: "Add page numbers", kind: "browser", multi: false, live: true },
-  { id: "watermark", title: "Add watermark", kind: "browser", multi: false, live: true },
+  { id: "rotate", title: "Rotate PDF", kind: "browser", multi: true, live: true },
+  { id: "page-numbers", title: "Add page numbers", kind: "browser", multi: true, live: true },
+  { id: "watermark", title: "Add watermark", kind: "browser", multi: true, live: true },
   { id: "crop", title: "Crop PDF", kind: "browser", multi: false, live: true },
   { id: "pdf-editor", title: "Edit PDF", kind: "browser", multi: false, live: true },
   { id: "forms", title: "PDF Forms", kind: "browser", multi: false, live: true },
@@ -35,6 +35,9 @@ export const PDF_TOOL_DEFS: PdfToolDef[] = [
 ];
 
 export const PDF_TOOL_IDS = new Set(PDF_TOOL_DEFS.map((t) => t.id));
+
+/** Tools whose "multi" means a batch of separate PDFs processed with the same settings (BUG-1685). */
+export const BATCH_TOOLS = new Set(["rotate", "page-numbers", "watermark"]);
 
 /** Per plan: max MB per file, max files per task (multi tools only), tasks per hour (0 = unlimited). */
 export type PdfPlanLimit = { maxMb: number; maxFiles: number; perHour: number };
@@ -55,8 +58,10 @@ function defaultFor(t: PdfToolDef): PdfToolSetting {
   if (t.kind === "server") {
     return { enabled: true, free: { maxMb: 10, maxFiles: 1, perHour: 3 }, pro: { maxMb: 50, maxFiles: t.multi ? 5 : 1, perHour: 30 } };
   }
-  const freeFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 20 : t.id === "merge" ? 10 : t.multi ? 5 : 1;
-  const proFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 100 : t.id === "merge" ? 50 : t.multi ? 20 : 1;
+  // BUG-1685: batch (same settings for several PDFs) is a Pro feature by default for these tools
+  const batchOnly = BATCH_TOOLS.has(t.id);
+  const freeFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 20 : t.id === "merge" ? 10 : batchOnly ? 1 : t.multi ? 5 : 1;
+  const proFiles = t.id === "compare" ? 2 : t.id === "jpg-to-pdf" || t.id === "scan" ? 100 : t.id === "merge" ? 50 : batchOnly ? 10 : t.multi ? 20 : 1;
   return { enabled: true, free: { maxMb: 25, maxFiles: freeFiles, perHour: 10 }, pro: { maxMb: 100, maxFiles: proFiles, perHour: 200 } };
 }
 

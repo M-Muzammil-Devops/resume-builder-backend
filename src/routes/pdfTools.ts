@@ -56,6 +56,22 @@ async function sendBlocked(reply: Reply, check: Blocked, plan: PdfPlan, userId: 
   });
 }
 
+/**
+ * BUG-1622 / BUG-1629: count + check + record in ONE transaction, serialised per user and tool with a
+ * Postgres advisory lock, so parallel requests cannot all see "2 of 3 used". The reserved event
+ * is deleted again by the caller when the task fails.
+ */
+async function reserveTask(userId: string, tool: string, since: Date, check: (used: number) => ReturnType<typeof checkPdfTask>, data: { files: number; bytes: number }) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"pdf:" + userId + ":" + tool}))`;
+    const used = await tx.pdfToolEvent.count({ where: { userId, tool, createdAt: { gte: since } } });
+    const c = check(used);
+    if (!c.ok) return { check: c, used, eventId: null as string | null };
+    const ev = await tx.pdfToolEvent.create({ data: { userId, tool, ...data }, select: { id: true } });
+    return { check: c, used, eventId: ev.id as string | null };
+  });
+}
+
 const usageSchema = z.object({
   tool: z.string().min(1).max(40),
   files: z.array(z.object({ size: z.number().int().min(0).max(5 * 1024 * 1024 * 1024) })).min(1).max(500),
@@ -119,12 +135,11 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     if (PDF_TOOL_DEFS.find((t) => t.id === tool)?.kind === "server") return reply.code(400).send({ error: "This tool runs on the server: use /pdf-tools/run.", code: "PDF_SERVER_TOOL" });
     const [settings, plan] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role)]);
     const since = new Date(Date.now() - HOUR);
-    const usedThisHour = await prisma.pdfToolEvent.count({ where: { userId, tool, createdAt: { gte: since } } });
     const sizes = files.map((f) => f.size);
-    const check = checkPdfTask(settings, plan, tool, sizes, usedThisHour, feature);
-    if (!check.ok) return sendBlocked(reply, check, plan, userId, tool, since);
     const bytes = Math.min(2_000_000_000, sizes.reduce((a, b) => a + b, 0));
-    await prisma.pdfToolEvent.create({ data: { userId, tool, files: files.length, bytes } });
+    const r = await reserveTask(userId, tool, since, (used) => checkPdfTask(settings, plan, tool, sizes, used, feature), { files: files.length, bytes });
+    if (!r.check.ok) return sendBlocked(reply, r.check as Blocked, plan, userId, tool, since);
+    const usedThisHour = r.used;
     const st = settings.tools[tool];
     const perHour = plan === "admin" ? 0 : (plan === "pro" ? st.pro : st.free).perHour;
     return { ok: true, usedThisHour: usedThisHour + 1, perHour, remaining: perHour ? Math.max(0, perHour - usedThisHour - 1) : null };
@@ -148,16 +163,18 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     }
     const [settings, plan] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role)]);
     const since = new Date(Date.now() - HOUR);
-    const usedThisHour = await prisma.pdfToolEvent.count({ where: { userId, tool, createdAt: { gte: since } } });
-    // Pre-check with size 0 (enabled, live, hourly) before reading the upload.
-    const pre = checkPdfTask(settings, plan, tool, [0], usedThisHour);
-    if (!pre.ok) return sendBlocked(reply, pre, plan, userId, tool, since);
+    // BUG-1622: reserve the hourly slot (enabled, live, hourly) BEFORE reading the upload; the
+    // `finally` below gives it back when the task fails or is rejected.
+    const pre = await reserveTask(userId, tool, since, (used) => checkPdfTask(settings, plan, tool, [0], used), { files: 1, bytes: 0 });
+    if (!pre.check.ok) return sendBlocked(reply, pre.check as Blocked, plan, userId, tool, since);
+    const usedThisHour = pre.used;
+    let eventId: string | null = pre.eventId;
     const st = settings.tools[tool];
     const maxMb = plan === "admin" ? 100 : (plan === "pro" ? st.pro : st.free).maxMb;
 
-    const dir = await newJobDir();
-    let eventId: string | null = null;
+    let dir = "";
     try {
+      dir = await newJobDir();
       const fields: Record<string, string> = {};
       let input = "";
       let name = "";
@@ -191,8 +208,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       if (def.id === "word-to-pdf" || def.id === "excel-to-pdf") {
         if (!officeMagicOk(path.extname(input).slice(1), await sniff(input))) throw new PdfServerError(415, "UNSUPPORTED_FORMAT", "This file does not look like the type its name says.");
       }
-      const ev = await prisma.pdfToolEvent.create({ data: { userId, tool, files: 1, bytes: size }, select: { id: true } });
-      eventId = ev.id;
+      if (eventId) await prisma.pdfToolEvent.update({ where: { id: eventId }, data: { bytes: size } });
 
       let out: string;
       let note = "";
@@ -238,7 +254,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       throw err;
     } finally {
       if (eventId) await prisma.pdfToolEvent.delete({ where: { id: eventId } }).catch(() => undefined);
-      await removeJobDir(dir);
+      if (dir) await removeJobDir(dir);
     }
   });
 }

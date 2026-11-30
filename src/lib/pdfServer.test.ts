@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
-import { PdfServerError, newJobDir, officeMagicOk, pdfServerCfg, protectPdf, removeJobDir, repairPdf, unlockPdf } from "./pdfServer";
+import { PdfServerError, newJobDir, officeMagicOk, pdfServerCfg, protectPdf, removeJobDir, repairPdf, sweepJobDirs, unlockPdf } from "./pdfServer";
 
 pdfServerCfg.workDir = path.join(os.tmpdir(), `rb-pdf-test-${process.pid}`);
 after(() => fs.rm(pdfServerCfg.workDir, { recursive: true, force: true }));
@@ -44,7 +44,8 @@ test("pdf server: office magic bytes match the extension", () => {
 test("pdf server: job folders are private and removed", async () => {
   const dir = await newJobDir();
   assert.match(path.basename(dir), /^j[a-z0-9]+-[a-f0-9]{12}$/);
-  assert.equal((await fs.stat(dir)).mode & 0o777, 0o700);
+  // POSIX permissions only (Windows reports 0o666 / 0o777 for every folder)
+  if (process.platform !== "win32") assert.equal((await fs.stat(dir)).mode & 0o777, 0o700);
   await removeJobDir(dir);
   assert.ok(!existsSync(dir));
   await removeJobDir("/etc"); // outside the work dir: ignored
@@ -78,4 +79,24 @@ test("pdf server: repair, protect, unlock with qpdf", { skip: !hasQpdf && "qpdf 
   } finally {
     await removeJobDir(dir);
   }
+});
+
+test("pdf server: sweeper removes old job folders only (BUG-1625)", async () => {
+  const oldDir = await newJobDir();
+  const freshDir = await newJobDir();
+  await fs.writeFile(path.join(oldDir, "input.pdf"), "x");
+  const other = path.join(pdfServerCfg.workDir, "keep-me");
+  await fs.mkdir(other, { recursive: true });
+  const old = new Date(Date.now() - 60 * 60_000);
+  await fs.utimes(oldDir, old, old);
+  await fs.utimes(other, old, old);
+  const n = await sweepJobDirs();
+  assert.ok(n >= 1);
+  assert.ok(!existsSync(oldDir), "old job folder removed");
+  assert.ok(existsSync(freshDir), "fresh job folder kept");
+  assert.ok(existsSync(other), "non-job folder ignored");
+  await removeJobDir(freshDir);
+  await fs.rm(other, { recursive: true, force: true });
+  // a path that only looks like a job folder outside the work dir is ignored
+  await removeJobDir(path.join(os.tmpdir(), "jabc-0123456789ab"));
 });

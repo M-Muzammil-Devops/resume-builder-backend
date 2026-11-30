@@ -349,7 +349,9 @@ install_nginx() {
     log "installing nginx (host)"
     apt_install nginx
   fi
-  run_root mkdir -p "$NGINX_DIR/sites-available" "$NGINX_DIR/sites-enabled"
+  run_root mkdir -p "$NGINX_DIR/sites-available" "$NGINX_DIR/sites-enabled" "$NGINX_DIR/snippets"
+  # Shared "hide upstream security headers" list used by the static locations (BUG-1633).
+  run_root install -m 0644 "$DEPLOY_DIR/nginx/rb-hide-headers.conf" "$NGINX_DIR/snippets/rb-hide-headers.conf"
   if ! run_root grep -Rqs 'sites-enabled' "$NGINX_DIR/nginx.conf"; then
     warn "$NGINX_DIR/nginx.conf does not include sites-enabled/*; add 'include $NGINX_DIR/sites-enabled/*;' inside http {}"
   fi

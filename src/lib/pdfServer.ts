@@ -6,6 +6,8 @@
  * allowed via sudoers): a transient systemd unit as the low-privilege "rbconv" user, no network,
  * memory cap and a hard timeout. Only one conversion runs at a time; a short queue waits.
  * Passwords never reach the process list: qpdf reads them from 0600 files (@argfile / --password-file).
+ * BUG-1625: job folders left behind by a crash, restart or timeout are swept at startup and every
+ * 5 minutes (older than 10 minutes); folders still owned by "rbconv" are removed through the wrapper.
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -31,6 +33,10 @@ export const pdfServerCfg = {
   /** Root-owned wrapper (sudo -n). Empty = run soffice directly (local development only). */
   officeWrapper: process.env.PDF_OFFICE_WRAPPER ?? "/usr/local/bin/rb-office-convert",
   officeTimeoutMs: Number(process.env.PDF_OFFICE_TIMEOUT_MS) || 120_000,
+  /** Node waits this long for the wrapper (its own hard limit is 130 s + chown-back), so it is never killed first. */
+  officeWrapperTimeoutMs: Number(process.env.PDF_OFFICE_WRAPPER_TIMEOUT_MS) || 150_000,
+  /** Job folders older than this are removed by the sweeper. */
+  sweepAgeMs: Number(process.env.PDF_SWEEP_AGE_MS) || 10 * 60_000,
   qpdfTimeoutMs: Number(process.env.PDF_QPDF_TIMEOUT_MS) || 60_000,
   maxQueue: Number(process.env.PDF_SERVER_MAX_QUEUE) || 6,
 };
@@ -40,8 +46,11 @@ export function serverToolsReady(): { qpdf: boolean; office: boolean } {
   return { qpdf: existsSync(pdfServerCfg.qpdf), office: existsSync(pdfServerCfg.soffice) && wrapperOk };
 }
 
-/** Tiny FIFO semaphore (one per engine). */
-function lane(concurrency: number) {
+/**
+ * Tiny FIFO semaphore (one per engine). BUG-1621: a job waits at most `maxWaitMs` for its turn, so
+ * queue time + run time stays under the nginx timeout (180 s); otherwise 503 PDF_BUSY (not counted).
+ */
+function lane(concurrency: number, maxWaitMs: number) {
   let active = 0;
   const waiting: Array<() => void> = [];
   return {
@@ -52,7 +61,21 @@ function lane(concurrency: number) {
       if (active + waiting.length >= concurrency + pdfServerCfg.maxQueue) {
         throw new PdfServerError(503, "PDF_BUSY", "The converter is busy right now. Please try again in a minute.");
       }
-      if (active >= concurrency) await new Promise<void>((r) => waiting.push(r));
+      if (active >= concurrency) {
+        let wake!: () => void;
+        const turn = new Promise<void>((r) => (wake = r));
+        waiting.push(wake);
+        let timer: NodeJS.Timeout | undefined;
+        const late = new Promise<"late">((r) => (timer = setTimeout(() => r("late"), maxWaitMs)));
+        const first = await Promise.race([turn.then(() => "turn" as const), late]);
+        clearTimeout(timer);
+        if (first === "late") {
+          const i = waiting.indexOf(wake);
+          if (i >= 0) waiting.splice(i, 1);
+          else waiting.shift()?.(); // woken at the same moment: pass the turn on
+          throw new PdfServerError(503, "PDF_BUSY", "The converter is busy right now. Please try again in a minute.");
+        }
+      }
       active++;
       try {
         return await job();
@@ -63,8 +86,8 @@ function lane(concurrency: number) {
     },
   };
 }
-const officeLane = lane(1);
-const qpdfLane = lane(2);
+const officeLane = lane(1, Number(process.env.PDF_OFFICE_MAX_WAIT_MS) || 25_000);
+const qpdfLane = lane(2, Number(process.env.PDF_QPDF_MAX_WAIT_MS) || 60_000);
 
 export async function newJobDir(): Promise<string> {
   await fs.mkdir(pdfServerCfg.workDir, { recursive: true, mode: 0o711 });
@@ -73,9 +96,67 @@ export async function newJobDir(): Promise<string> {
   return dir;
 }
 
+const JOB_RE = /^j[a-z0-9]+-[a-f0-9]{12}$/;
+type Log = { warn: (o: object, msg: string) => void; info?: (o: object, msg: string) => void };
+let log: Log = { warn: (o, msg) => console.warn(msg, o) };
+
+/** Deletes a job folder. If it is still owned by the conversion user (EACCES), asks the root wrapper. */
 export async function removeJobDir(dir: string) {
-  if (!dir.startsWith(pdfServerCfg.workDir)) return;
-  await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  const root = pdfServerCfg.workDir + path.sep;
+  if (!dir.startsWith(root) || !JOB_RE.test(path.basename(dir)) || path.dirname(dir) !== pdfServerCfg.workDir) return;
+  try {
+    await fs.rm(dir, { recursive: true, force: true });
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    const w = pdfServerCfg.officeWrapper;
+    if ((code === "EACCES" || code === "EPERM") && w && existsSync(w)) {
+      const r = await run("/usr/bin/sudo", ["-n", w, "--remove", dir], 30_000).catch((err) => ({ code: -1, out: String(err) }));
+      if (r.code === 0 && !existsSync(dir)) return;
+      log.warn({ dir: path.basename(dir), code, wrapper: r.code }, "pdf job folder could not be removed");
+      return;
+    }
+    log.warn({ dir: path.basename(dir), code }, "pdf job folder could not be removed");
+  }
+}
+
+/** Removes job folders older than `sweepAgeMs` (left by a crash, restart or timeout). Returns how many. */
+export async function sweepJobDirs(now = Date.now()): Promise<number> {
+  let names: string[];
+  try {
+    names = await fs.readdir(pdfServerCfg.workDir);
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  for (const name of names) {
+    if (!JOB_RE.test(name)) continue;
+    const dir = path.join(pdfServerCfg.workDir, name);
+    const st = await fs.lstat(dir).catch(() => null);
+    if (!st || !st.isDirectory() || now - st.mtimeMs < pdfServerCfg.sweepAgeMs) continue;
+    await removeJobDir(dir);
+    if (!existsSync(dir)) n++;
+  }
+  return n;
+}
+
+let sweeper: NodeJS.Timeout | null = null;
+/** Startup sweep plus one every 5 minutes. */
+export function startJobSweeper(logger?: Log, everyMs = 5 * 60_000): () => void {
+  if (logger) log = logger;
+  const tick = () =>
+    sweepJobDirs()
+      .then((n) => {
+        if (n) log.info?.({ removed: n }, "pdf job folders swept");
+      })
+      .catch((e) => log.warn({ err: String(e) }, "pdf job sweep failed"));
+  void tick();
+  if (sweeper) clearInterval(sweeper);
+  sweeper = setInterval(tick, everyMs);
+  sweeper.unref();
+  return () => {
+    if (sweeper) clearInterval(sweeper);
+    sweeper = null;
+  };
 }
 
 function run(cmd: string, args: string[], timeoutMs: number, cwd?: string): Promise<{ code: number | null; out: string }> {
@@ -207,7 +288,7 @@ export async function officeToPdf(dir: string, input: string): Promise<string> {
   const w = pdfServerCfg.officeWrapper;
   const r = await officeLane.run(() =>
     w
-      ? run("/usr/bin/sudo", ["-n", w, dir, path.basename(input)], pdfServerCfg.officeTimeoutMs + 10_000)
+      ? run("/usr/bin/sudo", ["-n", w, dir, path.basename(input)], pdfServerCfg.officeWrapperTimeoutMs)
       : run(
           pdfServerCfg.soffice,
           ["--headless", "--norestore", "--nolockcheck", "--nodefault", `-env:UserInstallation=file://${path.join(dir, "profile")}`, "--convert-to", "pdf", "--outdir", outDir, input],

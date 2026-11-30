@@ -29,6 +29,7 @@ import { coverLetterRoutes } from "./routes/coverLetters";
 import { adminActivityRoutes, trackingRoutes } from "./routes/activity";
 import { adminPdfRoutes, publicTemplateSettingsRoutes } from "./routes/adminPdf";
 import { adminPdfToolRoutes, pdfToolRoutes } from "./routes/pdfTools";
+import { startJobSweeper } from "./lib/pdfServer";
 import { audioRoutes } from "./routes/audio";
 import { contactRoutes } from "./routes/contact";
 import { adminV2Routes } from "./routes/adminV2";
@@ -203,6 +204,9 @@ async function main() {
 
   startRequestStats();
   app.addHook("onClose", async () => stopRequestStats());
+  // BUG-1625: remove PDF job folders left by a crash, restart or timeout.
+  const stopSweeper = startJobSweeper(app.log);
+  app.addHook("onClose", async () => stopSweeper());
 
   await app.listen({ port: env.apiPort, host: "0.0.0.0" });
   app.log.info(

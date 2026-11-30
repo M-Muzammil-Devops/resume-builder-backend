@@ -2,30 +2,68 @@
 # Resume Builder: LibreOffice headless conversion for the PDF tools (Word / Excel to PDF).
 # Installed as /usr/local/bin/rb-office-convert (root:root 0755). The API user may run it with
 #   ubuntu ALL=(root) NOPASSWD: /usr/local/bin/rb-office-convert
-# Usage: rb-office-convert <job-dir> <input-file-name>
-# The conversion runs as the "rbconv" system user in a transient systemd unit: no network,
-# read-only system, only the job folder writable, memory cap and a hard time limit.
+# Usage:
+#   rb-office-convert <job-dir> <input-file-name>   convert input -> <job-dir>/out/input.pdf
+#   rb-office-convert --remove <job-dir>            delete a job folder (also one still owned by rbconv)
+# The conversion runs as the "rbconv" system user in a transient systemd unit: no network, memory cap,
+# hard time limit and (BUG-1623) no host data: /etc, /var, /home, /root, /run, /srv, /opt ... are
+# empty; only /usr, the LibreOffice / font config from /etc and the job folder are visible, so a
+# document cannot pull host files (/etc, /home, app config) into the PDF through linked sections,
+# INCLUDETEXT/DDE fields or file:// images.
+# Link and field updates on load, and macros, are switched off in the profile as well.
 set -euo pipefail
 WORK_ROOT=/var/lib/rb-pdf
+JOB_RE="^${WORK_ROOT}/j[a-z0-9]+-[a-f0-9]{12}$"
+
+if [[ "${1:-}" == "--remove" ]]; then
+  DIR="${2:-}"
+  [[ "$DIR" =~ $JOB_RE ]] || { echo "bad job dir" >&2; exit 64; }
+  [[ -d "$DIR" && ! -L "$DIR" ]] || exit 0
+  rm -rf --one-file-system -- "$DIR"
+  exit 0
+fi
+
 DIR="${1:-}"; NAME="${2:-}"
-[[ "$DIR" =~ ^${WORK_ROOT}/j[a-z0-9]+-[a-f0-9]{12}$ ]] || { echo "bad job dir" >&2; exit 64; }
+[[ "$DIR" =~ $JOB_RE ]] || { echo "bad job dir" >&2; exit 64; }
 [[ "$NAME" =~ ^input\.(doc|docx|odt|rtf|txt|xls|xlsx|ods|csv)$ ]] || { echo "bad input name" >&2; exit 64; }
 [[ -d "$DIR" && ! -L "$DIR" && -f "$DIR/$NAME" && ! -L "$DIR/$NAME" ]] || { echo "missing input" >&2; exit 66; }
 OWNER="$(stat -c %u "$DIR")"
-mkdir -p "$DIR/out" "$DIR/home" "$DIR/tmp"
+# BUG-1625: always give the folder back to the API user, even on timeout or a signal, so it can delete it.
+trap 'chown -R "$OWNER" "$DIR" 2>/dev/null || true' EXIT
+trap 'exit 143' TERM INT HUP
+rm -rf -- "$DIR/out" "$DIR/home" "$DIR/tmp"
+mkdir -p "$DIR/out" "$DIR/home/lo/user" "$DIR/tmp"
+# Profile: never update links or fields on load (Writer Link 0 = never, Calc Link 1 = never), no macros.
+cat > "$DIR/home/lo/user/registrymodifications.xcu" <<'XCU'
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Field" oor:op="fuse"><value>false</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+</oor:items>
+XCU
 chown -R rbconv:rbconv "$DIR"
 chmod 0700 "$DIR"
+# BUG-1623: empty tmpfs over every tree with host data; only what LibreOffice needs from /etc comes back read-only.
+ETC_RO=(/etc/libreoffice /etc/fonts /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives /etc/localtime)
+MOUNTS=(-p TemporaryFileSystem=/etc:ro)
+for p in "${ETC_RO[@]}"; do [[ -e "$p" ]] && MOUNTS+=(-p "BindReadOnlyPaths=$p"); done
+for p in /var /srv /opt /mnt /media /snap /boot /run /lost+found; do [[ -d "$p" ]] && MOUNTS+=(-p "TemporaryFileSystem=$p:ro"); done
 set +e
 timeout 130 systemd-run --quiet --wait --collect --pipe \
   --uid=rbconv --gid=rbconv \
   -p MemoryMax=700M -p MemorySwapMax=512M -p CPUQuota=150% -p TasksMax=64 -p RuntimeMaxSec=120 \
-  -p PrivateNetwork=yes -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
-  -p PrivateDevices=yes -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes \
-  -p ReadWritePaths="$DIR" \
-  -E HOME="$DIR/home" -E TMPDIR="$DIR/tmp" -E LANG=C.UTF-8 \
+  -p PrivateNetwork=yes -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=tmpfs -p PrivateTmp=yes \
+  -p PrivateDevices=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes \
+  -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes -p ProtectProc=invisible \
+  -p LockPersonality=yes -p RestrictAddressFamilies=AF_UNIX -p RestrictNamespaces=yes \
+  "${MOUNTS[@]}" -p BindPaths="$DIR" \
+  -E HOME="$DIR/home" -E TMPDIR="$DIR/tmp" -E LANG=C.UTF-8 -E SAL_USE_VCLPLUGIN=svp \
   /usr/bin/soffice --headless --norestore --nolockcheck --nodefault \
     "-env:UserInstallation=file://$DIR/home/lo" --convert-to pdf --outdir "$DIR/out" "$DIR/$NAME"
 RC=$?
 set -e
-chown -R "$OWNER" "$DIR"
 exit $RC
