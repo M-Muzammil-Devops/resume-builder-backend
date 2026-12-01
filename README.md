@@ -495,3 +495,6 @@ All routes sit under `/admin` behind `adminGuard` (session + admin access + per-
   - *Maintenance mode* on: a banner with the message shows at the top of the public site (the admin console is not affected; the site keeps working).
   - Integrations (SMTP, Google, Facebook, Google Analytics) show "Configured" / "Not configured" from the server env only.
 - Migrations: `20261127120000_admin_dashboard_v2`, `20261127150000_audio_jobs` (both additive only).
+
+## Fix batch R20 (QA run 22)
+- **1770**: `POST /pdf-tools/sign/digital` refuses a switched-off Sign for admins too (403 `PDF_TOOL_UNAVAILABLE`, same rule and code as `/usage` and `/run/:tool`).

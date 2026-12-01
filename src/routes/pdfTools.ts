@@ -202,7 +202,8 @@ export async function pdfToolRoutes(app: FastifyInstance) {
     const [settings, plan, user] = await Promise.all([getPdfToolSettings(), planOf(userId, request.user.role), prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true } })]);
     if (!user) return reply.code(401).send({ error: "Sign in again.", code: "UNAUTHORIZED" });
     const st = settings.tools.sign;
-    if (!st?.enabled && plan !== "admin") return reply.code(403).send({ error: "Sign PDF is switched off right now.", code: "PDF_TOOL_DISABLED" });
+    // BUG-1770: switched off means off for admins too, with the same reply as /usage and /run/:tool
+    if (!st?.enabled) return reply.code(403).send({ error: "Sign PDF is turned off right now.", code: "PDF_TOOL_UNAVAILABLE" });
     const maxMb = plan === "admin" ? 100 : (plan === "pro" ? st.pro : st.free).maxMb;
     // BUG-1735: each digital signature counts as a task ("sign:digital") with the Sign tool's hourly limit,
     // reserved before the upload is read; a signature that fails gives its slot back.
