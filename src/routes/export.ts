@@ -8,6 +8,7 @@ import { z } from "zod";
 import { prisma } from "../prisma";
 import { env } from "../config/env";
 import { resolveChromeExecutable } from "../lib/chrome";
+import { stampCvotterMeta } from "../lib/pdfMeta";
 import { storedResumeContent, storedResumeDesign } from "../lib/resumeContent";
 import { safePhotoUrl } from "../lib/resumeSchema";
 import { tooLongError } from "./resumes";
@@ -926,13 +927,14 @@ export async function exportRoutes(app: FastifyInstance) {
           margin: { top: "0", right: "0", bottom: "0", left: "0" },
         });
         await extras.onRendered?.();
+        const stamped = await stampCvotterMeta(pdf);
         return reply
           .header("Content-Type", "application/pdf")
           .header(
             "Content-Disposition",
             `${disposition}; filename="${baseName}.pdf"; filename*=UTF-8''${encodeURIComponent(baseName)}.pdf`
           )
-          .send(Buffer.from(pdf));
+          .send(stamped);
       } finally {
         await browser.close();
       }

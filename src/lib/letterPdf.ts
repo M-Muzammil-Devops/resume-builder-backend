@@ -1,4 +1,5 @@
 import { resolveChromeExecutable } from "./chrome";
+import { stampCvotterMeta } from "./pdfMeta";
 
 /**
  * Batch 2: business-letter PDF from self-contained HTML (no scripts, no network).
@@ -25,7 +26,7 @@ export async function pdfFromHtml(html: string, pageSize: "A4" | "US Letter" = "
       width: pageSize === "US Letter" ? "8.5in" : "210mm",
       height: pageSize === "US Letter" ? "11in" : "297mm",
     });
-    return Buffer.from(pdf);
+    return stampCvotterMeta(pdf);
   } finally {
     await browser.close();
   }
