@@ -5,7 +5,7 @@ import { normalizeExportSettings } from "../lib/exportSettings";
 
 test("watermark only for free accounts when enabled", () => {
   const on = normalizeExportSettings({ watermarkFree: true });
-  assert.equal(pdfExtrasFor(on, "user").watermark, "Made with ResumeBuilder");
+  assert.equal(pdfExtrasFor(on, "user").watermark, "Made with CVotter");
   assert.equal(pdfExtrasFor(on, "admin").watermark, null);
   assert.equal(pdfExtrasFor(normalizeExportSettings({}), "user").watermark, null);
 });

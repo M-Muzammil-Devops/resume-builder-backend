@@ -2,7 +2,7 @@
  * BUG-1665: certificate-based (PAdES, ETSI.CAdES.detached) signatures with a SELF-SIGNED certificate.
  *
  * - One certificate per account, made on first use: RSA-2048 key + X.509 (CN = the user's name,
- *   O = "ResumeBuilder self-signed", 3 years). PDF readers show the signer as "not trusted /
+ *   O = "CVotter self-signed", 3 years). PDF readers show the signer as "not trusted /
  *   unknown issuer" unless the user trusts the certificate; the signature still proves the file
  *   was not changed after signing.
  * - Keys live OUTSIDE the repository in PDF_SIGN_DIR (default /var/lib/rb-sign): folder 0700, one
@@ -70,7 +70,7 @@ async function userCert(userId: string, who: SignerInfo): Promise<{ keyPem: stri
     cert.validity.notAfter = new Date(now.getTime() + 3 * 365 * 24 * 3600_000);
     const attrs = [
       { name: "commonName", value: (who.name || who.email).slice(0, 64) },
-      { name: "organizationName", value: "ResumeBuilder self-signed" },
+      { name: "organizationName", value: "CVotter self-signed" },
       { shortName: "OU", value: "Not issued by a certificate authority" },
     ];
     cert.setSubject(attrs);
@@ -156,7 +156,7 @@ export async function signPdfDigital(userId: string, who: SignerInfo, pdf: Buffe
     name: (who.name || who.email).slice(0, 64),
     location: (o.location || "").slice(0, 80),
     subFilter: SUBFILTER_ETSI_CADES_DETACHED,
-    appName: "ResumeBuilder PDF tools",
+    appName: "CVotter PDF tools",
     signatureLength: 16384,
   });
   const withPlaceholder = Buffer.from(await doc.save({ useObjectStreams: false }));

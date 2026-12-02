@@ -396,7 +396,7 @@ export async function letterDocx(doc: LetterDoc): Promise<Buffer> {
     );
   }
   const file = new Document({
-    creator: f.name || "ResumeBuilder",
+    creator: f.name || "CVotter",
     title: doc.title,
     sections: [
       {

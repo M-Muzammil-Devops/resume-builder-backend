@@ -93,7 +93,7 @@ test("BUG-1408 auth emails have HTML, text, footer and an ignore line; links are
   assert.match(mail.html, /<a href="https:\/\/x\.test\/verify-email\?token=a&amp;b=&lt;c&gt;"/);
   assert.match(mail.text, /https:\/\/x\.test\/verify-email\?token=a&b=<c>/);
   assert.match(mail.html, /ignore this email/);
-  assert.match(mail.text, /ResumeBuilder/);
+  assert.match(mail.text, /CVotter/);
   assert.doesNotMatch(mail.html, /<script/i);
 });
 

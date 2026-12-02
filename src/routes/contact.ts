@@ -106,8 +106,8 @@ export async function contactRoutes(
       return reply.code(429).send({ error: "Too many messages from this network. Please try again in an hour.", code: "RATE_LIMITED" });
     }
     const when = new Date().toISOString();
-    const subject = `[ResumeBuilder] Contact form: ${name}`.slice(0, 160);
-    const text = `New message from the ResumeBuilder contact form\n\nName: ${name}\nEmail: ${email}\nIP: ${ip}\nTime: ${when}\n\n${message}\n`;
+    const subject = `[CVotter] Contact form: ${name}`.slice(0, 160);
+    const text = `New message from the CVotter contact form\n\nName: ${name}\nEmail: ${email}\nIP: ${ip}\nTime: ${when}\n\n${message}\n`;
     const html =
       `<h2>New contact form message</h2>` +
       `<p><b>Name:</b> ${escapeHtml(name)}<br><b>Email:</b> ${escapeHtml(email)}<br><b>IP:</b> ${escapeHtml(ip)}<br><b>Time:</b> ${when}</p>` +

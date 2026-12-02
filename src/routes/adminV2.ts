@@ -334,7 +334,7 @@ function invoicePdf(inv: {
       { x1: 50, y1: 470, x2: 545, y2: 470 },
     ],
     lines: [
-      { x: 50, y: 800, text: "ResumeBuilder", size: 20, bold: true, color: [255, 255, 255] },
+      { x: 50, y: 800, text: "CVotter", size: 20, bold: true, color: [255, 255, 255] },
       { x: 420, y: 800, text: "INVOICE", size: 16, bold: true, color: [196, 181, 253] },
       { x: 50, y: 730, text: `Invoice ${inv.invoiceNumber}`, size: 14, bold: true },
       { x: 50, y: 710, text: `Status: ${inv.status}`, size: 10, color: inv.status === "PAID" ? [22, 163, 74] : inv.status === "FAILED" ? [225, 29, 72] : [217, 119, 6] },
@@ -346,12 +346,12 @@ function invoicePdf(inv: {
       { x: 330, y: 630, text: d(inv.paidAt), size: 11 },
       { x: 50, y: 570, text: "Description", size: 9, bold: true, color: [100, 110, 140] },
       { x: 430, y: 570, text: "Amount", size: 9, bold: true, color: [100, 110, 140] },
-      { x: 50, y: 535, text: `ResumeBuilder ${inv.plan === "PRO" ? "Pro" : inv.plan} plan`, size: 11 },
+      { x: 50, y: 535, text: `CVotter ${inv.plan === "PRO" ? "Pro" : inv.plan} plan`, size: 11 },
       { x: 430, y: 535, text: money(inv.amountCents, inv.currency), size: 11 },
       { x: 330, y: 485, text: "Total", size: 12, bold: true },
       { x: 430, y: 485, text: money(inv.amountCents, inv.currency), size: 12, bold: true, color: violet },
       { x: 50, y: 430, text: inv.provider ? `Payment provider: ${inv.provider}` : "Payment provider: -", size: 9, color: [100, 110, 140] },
-      { x: 50, y: 60, text: "ResumeBuilder by ElevateSofts - devops.elevatesofts.com", size: 8, color: [130, 140, 170] },
+      { x: 50, y: 60, text: "CVotter — cvotter.com", size: 8, color: [130, 140, 170] },
     ],
   });
 }
@@ -591,8 +591,8 @@ export async function adminV2Routes(app: FastifyInstance) {
       try {
         const res = await sendMail({
           to: email,
-          subject: "You're invited to the ResumeBuilder admin console",
-          text: `Hi${member.name ? ` ${member.name}` : ""},\n\n${admin.email} added you to the ResumeBuilder admin team as ${role.replace("_", " ")}.\nSign in with this email at ${url}\n(Create an account first at /register if you don't have one.)\n`,
+          subject: "You're invited to the CVotter admin console",
+          text: `Hi${member.name ? ` ${member.name}` : ""},\n\n${admin.email} added you to the CVotter admin team as ${role.replace("_", " ")}.\nSign in with this email at ${url}\n(Create an account first at /register if you don't have one.)\n`,
         });
         emailed = res.delivered;
       } catch (err) {

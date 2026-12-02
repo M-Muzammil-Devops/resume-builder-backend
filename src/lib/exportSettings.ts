@@ -8,7 +8,7 @@ export const exportSettingsSchema = z.object({
   defaultPageSize: z.enum(["A4", "US Letter"]),
   /** Extra outer PDF margin in millimetres (0 = the resume's own margins only). */
   marginMm: z.number().int().min(0).max(30),
-  /** "Made with ResumeBuilder" footer on PDFs of free (non-admin) accounts. */
+  /** "Made with CVotter" footer on PDFs of free (non-admin) accounts. */
   watermarkFree: z.boolean(),
   watermarkText: z.string().trim().min(1).max(80),
   /** PDF exports per calendar month (UTC); 0 = unlimited. */
@@ -24,7 +24,7 @@ export const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   defaultPageSize: "A4",
   marginMm: 0,
   watermarkFree: false,
-  watermarkText: "Made with ResumeBuilder",
+  watermarkText: "Made with CVotter",
   maxExports: { free: 0, pro: 0 },
 };
 

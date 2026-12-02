@@ -4,7 +4,7 @@ import { DEFAULT_ADMIN_SETTINGS, adminSettingsSchema, normalizeAdminSettings } f
 
 test("admin settings: defaults when nothing is stored", () => {
   assert.deepEqual(normalizeAdminSettings(null), DEFAULT_ADMIN_SETTINGS);
-  assert.equal(DEFAULT_ADMIN_SETTINGS.siteName, "ResumeBuilder");
+  assert.equal(DEFAULT_ADMIN_SETTINGS.siteName, "CVotter");
   assert.equal(DEFAULT_ADMIN_SETTINGS.freeLimits.pdfExportsPerMonth, 5);
   assert.equal(DEFAULT_ADMIN_SETTINGS.registrationOpen, true);
   assert.equal(DEFAULT_ADMIN_SETTINGS.maintenance.enabled, false);
@@ -12,7 +12,7 @@ test("admin settings: defaults when nothing is stored", () => {
 
 test("admin settings: bad stored fields fall back one by one", () => {
   const v = normalizeAdminSettings({ siteName: "", supportEmail: "nope", registrationOpen: false, freeLimits: { maxResumes: -1, audioMinutesPerMonth: 30 } });
-  assert.equal(v.siteName, "ResumeBuilder");
+  assert.equal(v.siteName, "CVotter");
   assert.equal(v.supportEmail, "");
   assert.equal(v.registrationOpen, false);
   assert.equal(v.freeLimits.maxResumes, 5);

@@ -20,7 +20,7 @@ export const adminSettingsSchema = z.object({
     audioMinutesPerMonth: z.number().int().min(0).max(100000),
     /** Resumes a Free account can keep (0 = unlimited). */
     maxResumes: z.number().int().min(0).max(1000),
-    /** "Made with ResumeBuilder" footer on Free PDFs. Live: export settings. */
+    /** "Made with CVotter" footer on Free PDFs. Live: export settings. */
     watermark: z.boolean(),
     /** Free plan: PDF download is blocked above this many sections (Header excluded; 0 = unlimited). */
     maxSectionsForFreePdf: z.number().int().min(0).max(100),
@@ -40,7 +40,7 @@ type StoredSettings = Omit<AdminSettings, "freeLimits"> & {
 };
 
 export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
-  siteName: "ResumeBuilder",
+  siteName: "CVotter",
   supportEmail: "",
   freeLimits: {
     pdfExportsPerMonth: 5,
