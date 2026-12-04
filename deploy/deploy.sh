@@ -374,6 +374,10 @@ other_default_servers() {
 render_nginx_conf() { # render_nginx_conf DEFAULT_FLAG -> site config on stdout
   local default_flag="$1" domain server_name frontend backend
   domain="$(get_env DOMAIN)"; server_name="${domain:-_}"
+  # Keep www.<apex> in server_name so a later render does not drop it.
+  if [[ -n "$domain" && "$domain" != "_" && "$domain" != www.* ]]; then
+    server_name="$domain www.$domain"
+  fi
   # NGINX_*_UPSTREAM overrides exist for testing / unusual setups; normally 127.0.0.1:<port>.
   frontend="${NGINX_FRONTEND_UPSTREAM:-127.0.0.1:$(frontend_port)}"
   backend="${NGINX_BACKEND_UPSTREAM:-127.0.0.1:$(backend_port)}"
@@ -484,6 +488,7 @@ setup_tls() {
 
   # Issues the certificate once (later runs only re-install it into the freshly written site file).
   local args=(--nginx -d "$domain" --cert-name "$domain" --non-interactive --agree-tos --redirect --keep-until-expiring)
+  if [[ -n "$domain" && "$domain" != www.* ]]; then args+=(-d "www.$domain"); fi
   if [[ -n "$email" ]]; then args+=(--email "$email" --no-eff-email); fi
   if ! run_root certbot "${args[@]}"; then
     warn "certbot failed; site stays on HTTP. Check DNS and that port 80 is open in the Security Group, then re-run."
@@ -616,9 +621,13 @@ write_backend_env() {
     "CHROME_PATH=$chrome"
   )
   # Single .env: upsert the fixed host values in place (other keys are left untouched).
-  local tmp kv k v changed=0
+  # Do not collapse a multi-origin CORS_ORIGIN (apex + www + legacy) down to only APP_URL.
+  local tmp kv k v changed=0 cors_now skip_cors=0
+  cors_now="$(get_env CORS_ORIGIN)"
+  if [[ -n "$cors_now" && -n "$app_url" && "$cors_now" == *"$app_url"* ]]; then skip_cors=1; fi
   for kv in "${fixed[@]}"; do
     k="${kv%%=*}"; v="${kv#*=}"
+    [[ $skip_cors -eq 1 && "$k" == "CORS_ORIGIN" ]] && continue
     tmp="$(umask 077; mktemp "$DEPLOY_DIR/.env.XXXXXX")"
     K="$k" V="$v" awk '{ sub(/\r$/, "") } index($0, ENVIRON["K"] "=") == 1 { if (!done) print ENVIRON["K"] "=" ENVIRON["V"]; done=1; next } { print }
       END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }' "$ENV_FILE" > "$tmp"
