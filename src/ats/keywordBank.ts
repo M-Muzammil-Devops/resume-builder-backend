@@ -48,6 +48,12 @@ export const SYNONYMS: string[][] = [
   ["electronic health records", "ehr", "emr"],
   ["b2b", "business to business"],
   ["saas", "software as a service"],
+  // BUG-1821: common short forms people write in job posts.
+  ["css", "css3"],
+  ["html", "html5"],
+  ["tailwind css", "tailwind", "tailwindcss"],
+  ["graphql", "gql"],
+  ["terraform", "tf"],
 ];
 
 /** Semantic families: related terms that count as a partial ("semantic") match. */

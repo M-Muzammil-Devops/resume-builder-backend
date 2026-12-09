@@ -183,7 +183,10 @@ export class JobFeedService {
       this.lastReport.set(p.source, { source: p.source, label: SOURCE_LABEL[p.source], status: "failed", count: 0, error, fetchedAt: at.toISOString() });
     }
     if (changed || !this.cache) await this.reload();
-    return this.reports();
+    // B4: a provider that was not due this time was not fetched now: report it as cached, so a second
+    // Refresh right away says "already up to date" instead of "refreshed" again.
+    const ran = new Set(due.map((p) => p.source));
+    return this.reports().map((r) => (ran.has(r.source) || r.status !== "fetched" ? r : { ...r, status: "cached" as const }));
   }
 
   private async reload() {

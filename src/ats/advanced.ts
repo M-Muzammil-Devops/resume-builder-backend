@@ -385,6 +385,19 @@ const DISPLAY: Record<string, string> = {
   "machine learning": "Machine Learning", "artificial intelligence": "AI", "natural language processing": "NLP", hubspot: "HubSpot",
   quickbooks: "QuickBooks", bigquery: "BigQuery", "scikit-learn": "scikit-learn", "react native": "React Native", datadog: "Datadog",
 };
+const ALIAS_DISPLAY: Record<string, string> = {
+  js: "JS", ts: "TS", k8s: "K8s", node: "Node", nodejs: "NodeJS", reactjs: "ReactJS", "react.js": "React.js", nextjs: "NextJS",
+  vuejs: "VueJS", "vue.js": "Vue.js", postgres: "Postgres", psql: "psql", mongo: "Mongo", go: "Go", csharp: "CSharp", cpp: "CPP",
+  dotnet: "dotnet", es6: "ES6", ecmascript: "ECMAScript", css3: "CSS3", html5: "HTML5", gql: "GQL", tf: "TF", tailwind: "Tailwind",
+  ml: "ML", ai: "AI", nlp: "NLP", ux: "UX", ui: "UI", seo: "SEO", crm: "CRM", kpi: "KPI", kpis: "KPIs", qa: "QA", bi: "BI",
+  iac: "IaC", sre: "SRE", sdlc: "SDLC", cicd: "CICD", gcp: "GCP", aws: "AWS",
+};
+/** How the job post wrote a short form ("js" -> "JS"). */
+function aliasLabel(spelling: string): string {
+  const s = spelling.toLowerCase().trim();
+  return ALIAS_DISPLAY[s] ?? (s.length <= 3 ? s.toUpperCase() : s.replace(/(^|[\s-])([a-z])/g, (_, a: string, b: string) => a + b.toUpperCase()));
+}
+
 /** Human label for a canonical term ("ci/cd" -> "CI/CD", "kubernetes" -> "Kubernetes"). */
 export function prettyKeyword(term: string): string {
   const c = canonical(term);
@@ -453,9 +466,14 @@ export function jdKeywords(jd: string, extra: string[] = []): JdTerm[] {
     .slice(0, 30);
 }
 
-function matchTerm(m: Model, term: string): { kind: AtsKeywordMatch["kind"]; matchedAs: string } | null {
+function matchTerm(m: Model, term: string, spelling?: string): { kind: AtsKeywordMatch["kind"]; matchedAs: string } | null {
   const c = canonical(term);
   const has = (v: string) => (AMBIGUOUS.has(v) ? jdHas(m.plain, m.normAll, v) : hasTerm(m.normAll, v));
+  // BUG-1821: the job post wrote a short form ("JS") and the resume the full name ("JavaScript"): a ≈ synonym match.
+  const sp = spelling ? spelling.toLowerCase().trim() : "";
+  if (sp && sp !== c && canonical(sp) === c && !has(sp)) {
+    for (const v of variants(c)) if (v !== sp && has(v)) return { kind: "synonym", matchedAs: v };
+  }
   if (has(c) || has(term)) return { kind: "exact", matchedAs: c };
   for (const v of variants(c)) if (v !== c && has(v)) return { kind: "synonym", matchedAs: v };
   // Stemmed phrase match: "stakeholder management" ~ "managed stakeholders".
@@ -499,6 +517,7 @@ function keywordLayer(m: Model, opts: AtsOptions, issues: AtsIssue[]): { layer: 
     terms = bench.keywords.map((k, i) => ({ term: k, spelling: k, group: i < 8 ? "required" : "niceToHave", count: 1 }));
   }
   const matches: AtsKeywordMatch[] = [];
+  const jdSpelling = new Map<AtsKeywordMatch, string>();
   const missing: JdTerm[] = [];
   let got = 0;
   let total = 0;
@@ -506,17 +525,21 @@ function keywordLayer(m: Model, opts: AtsOptions, issues: AtsIssue[]): { layer: 
   for (const t of terms) {
     const imp = t.group === "required" ? 2 : 1;
     total += imp;
-    const hit = matchTerm(m, t.term);
+    const hit = matchTerm(m, t.term, t.spelling);
     if (hit) {
       got += imp * weight[hit.kind];
       matches.push({ keyword: t.term, matchedAs: hit.matchedAs, kind: hit.kind, group: t.group });
+      if (hit.kind === "synonym" && t.spelling && canonical(t.spelling) === canonical(t.term) && t.spelling !== canonical(t.term)) {
+        jdSpelling.set(matches[matches.length - 1], t.spelling);
+      }
     } else missing.push(t);
   }
   const coverage = total ? got / total : 0;
   const pts = Math.round(35 * Math.min(1, coverage / 0.85));
   const L = (term: string) => prettyKeyword(term);
   for (const x of matches) {
-    x.keyword = L(x.keyword);
+    const written = jdSpelling.get(x);
+    x.keyword = written ? aliasLabel(written) : L(x.keyword);
     x.matchedAs = x.kind === "exact" ? x.keyword : asWritten(m.plain, x.matchedAs);
   }
   const inSkills = matches.filter((x) => variants(x.keyword).some((v) => hasTerm(m.normSkills, v)) || hasTerm(m.normSkills, x.matchedAs)).length;
