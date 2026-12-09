@@ -4,15 +4,24 @@ import { jobDescriptionRejection, keywordMatches } from "../ats/engine";
 import { extractKeywords } from "../lib/keywords";
 import { analyzeResume, filterValidSuggestions, rewriteFragment } from "./improveEngine";
 
-function modelCandidates() {
-  const preferred = process.env.GEMINI_MODEL || "gemini-2.0-flash";
-  const extras = [
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-8b",
-    "gemini-2.0-flash",
-  ];
-  return [...new Set([preferred, ...extras])];
+/**
+ * A3: current light models only (the 1.5 / 2.0 names are retired and just added slow 404s).
+ * GEMINI_MODEL comes first; a model that answers 404 / "not found" is skipped for an hour.
+ */
+export const FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-flash-lite-latest"];
+const deadModels = new Map<string, number>();
+const DEAD_MS = 60 * 60_000;
+
+export function modelCandidates(): string[] {
+  const preferred = (process.env.GEMINI_MODEL || "").trim();
+  const now = Date.now();
+  const list = [...new Set([preferred, ...FALLBACK_MODELS].filter(Boolean))];
+  const alive = list.filter((m) => (deadModels.get(m) ?? 0) < now);
+  return alive.length ? alive : list;
+}
+
+export function primaryModel(): string {
+  return modelCandidates()[0];
 }
 
 function getGenAI() {
@@ -21,31 +30,67 @@ function getGenAI() {
   return new GoogleGenerativeAI(key);
 }
 
-async function generateJson<T>(prompt: string, fallback: T): Promise<T> {
+export function geminiConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY);
+}
+
+type GenOptions = { timeoutMs?: number; maxModels?: number; temperature?: number };
+
+function parseJsonText(text: string): unknown {
+  const cleaned = text
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+/** Never logs the prompt, the response body or the key; only the model name and a short reason. */
+function failReason(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = /\[(\d{3})[^\]]*\]/.exec(msg)?.[1] ?? (/timed? ?out|abort/i.test(msg) ? "timeout" : "error");
+  return status;
+}
+
+async function generateJson<T>(prompt: string, fallback: T, opts: GenOptions = {}): Promise<T> {
   const genAI = getGenAI();
   if (!genAI) return fallback;
 
   const fullPrompt = `${prompt}\n\nRespond with valid JSON only. No markdown fences.`;
-  let lastErr: unknown;
+  const models = modelCandidates().slice(0, opts.maxModels ?? 3);
+  let last = "";
 
-  for (const modelName of modelCandidates()) {
+  for (const modelName of models) {
     try {
-      const model = genAI.getGenerativeModel({ model: modelName });
+      const model = genAI.getGenerativeModel(
+        {
+          model: modelName,
+          generationConfig: { responseMimeType: "application/json", ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}) },
+        },
+        { timeout: opts.timeoutMs ?? 20_000 }
+      );
       const result = await model.generateContent(fullPrompt);
-      const text = result.response.text().trim();
-      const cleaned = text
-        .replace(/^```json\s*/i, "")
-        .replace(/^```\s*/i, "")
-        .replace(/```$/i, "");
-      return JSON.parse(cleaned) as T;
+      return parseJsonText(result.response.text()) as T;
     } catch (err) {
-      lastErr = err;
-      console.warn(`Gemini model ${modelName} failed, trying next…`);
+      last = failReason(err);
+      if (last === "404") deadModels.set(modelName, Date.now() + DEAD_MS);
+      console.warn(`Gemini model ${modelName} failed (${last}), trying next…`);
+      // A bad request will fail the same way on every model.
+      if (last === "400") break;
     }
   }
 
-  console.warn("Gemini failed, using local fallback:", lastErr);
+  console.warn(`Gemini failed (${last || "no model"}), using local fallback`);
   return fallback;
+}
+
+/** A3: JSON from the light model with a hard overall deadline; null on any failure (caller falls back). */
+export async function generateJsonOrNull(prompt: string, opts: GenOptions & { deadlineMs: number }): Promise<unknown | null> {
+  if (!geminiConfigured()) return null;
+  const miss = Symbol("miss");
+  const result = await withTimeout<unknown>(generateJson<unknown>(prompt, miss, { ...opts, timeoutMs: Math.min(opts.timeoutMs ?? 15_000, opts.deadlineMs) }), opts.deadlineMs, miss);
+  return result === miss ? null : result;
 }
 
 function resumePlainText(doc: ResumeDocument): string {
