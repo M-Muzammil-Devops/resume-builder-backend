@@ -389,6 +389,12 @@ export interface ResumeDesign {
   listColumns?: 1 | 2 | 3 | 4;
   /** "compact": tighter entry padding, no dotted dividers (dense one-page templates). */
   density?: "comfortable" | "compact";
+  marginXIn?: number;
+  marginYIn?: number;
+  headerAlign?: "left" | "center" | "right";
+  dateAlign?: "left" | "right";
+  locationAlign?: "left" | "right";
+  skillsArrangement?: "comma" | "comma-list" | "columns";
 }
 
 export interface ResumeContent {
