@@ -399,6 +399,11 @@ export async function pdfToolRoutes(app: FastifyInstance) {
       if (!input) throw new PdfServerError(400, "NO_FILE", "Choose a file to upload.");
       const size = truncated ? maxMb * 1024 * 1024 + 1 : (await fs.stat(input)).size;
       if (size === 0) throw new PdfServerError(422, "EMPTY_FILE", "The file is empty.");
+      // Guests have their own (lower) size cap; the plan check below only knows the Free plan's cap.
+      if (guest && size > maxMb * 1024 * 1024) {
+        guestRefund = false;
+        return reply.code(403).send({ error: `Without an account, files can be up to ${maxMb} MB. A free account allows bigger files.`, code: "PDF_LIMIT", reason: "file_size", limit: maxMb, plan: "guest", upgrade: false, signup: true });
+      }
       const check = checkPdfTask(settings, plan, tool, [size], usedThisHour);
       if (!check.ok) {
         if (guest) guestRefund = false;
