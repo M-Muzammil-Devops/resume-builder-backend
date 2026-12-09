@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { atsCheck, coverLetter, generateJsonOrNull, geminiConfigured, improveText, primaryModel, rewriteShorter, tailorForJob } from "../ai/gemini";
+import { atsCheck, coverLetter, generateJsonOrNull, geminiConfigured, improveText, primaryModel, rewriteField, tailorForJob } from "../ai/gemini";
 import { JD_MAX, JD_MIN, buildPrompt, cacheKeyFor, localTailor, tailorLines, validateAi, type TailorResult } from "../ai/jdTailor";
 import { jobDescriptionRejection } from "../ats/engine";
 import { cacheGet, cacheSet } from "../lib/redis";
@@ -87,6 +87,13 @@ const aiHits = new Map<string, number[]>();
 
 /** BUG-1400: per signed-in user (not per IP), per route group, per minute. */
 export const AI_LIMIT_PER_MINUTE = 20;
+
+/** Gives back the newest per-minute AI request of this caller (the call produced no change). */
+export function refundRate(request: FastifyRequest) {
+  const key = `${request.user?.userId || request.ip || "anon"}`;
+  const recent = aiHits.get(key);
+  if (recent?.length) recent.pop();
+}
 
 export function rateLimited(request: FastifyRequest, reply: FastifyReply, limit = AI_LIMIT_PER_MINUTE): boolean {
   const now = Date.now();
@@ -217,8 +224,10 @@ export async function aiRoutes(app: FastifyInstance) {
         variant: z.number().int().min(0).max(3).optional(),
       })
       .parse(request.body);
-    const text = await rewriteShorter(body.text, body.mode, body.variant ?? 0);
-    return { text };
+    const r = await rewriteField(body.text, body.mode, body.variant ?? 0);
+    // "Looks good already": no change made, so it does not use up one of the per-minute AI requests.
+    if (r.unchanged) refundRate(request);
+    return { text: r.text, unchanged: r.unchanged };
   });
 
   app.post("/ai/ats-check", async (request, reply) => {

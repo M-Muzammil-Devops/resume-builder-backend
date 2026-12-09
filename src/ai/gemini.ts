@@ -97,17 +97,36 @@ function resumePlainText(doc: ResumeDocument): string {
   return JSON.stringify(doc.content, null, 2);
 }
 
-export async function rewriteShorter(
+/** Compare two texts ignoring case, spacing, quotes and punctuation (a "rewrite" that only moves a comma is no change). */
+export function sameText(a: string, b: string): boolean {
+  const n = (t: string) =>
+    t
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;|&amp;/gi, " ")
+      .toLowerCase()
+      .replace(/[\u2018\u2019\u201c\u201d'"`.,;:!?()\[\]\-\u2013\u2014•*]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  return n(a) === n(b);
+}
+
+export type RewriteResult = { text: string; unchanged: boolean };
+
+/**
+ * Field rewrite (Make Shorter / Improve / Make Longer / Fix Grammar). For Improve and Grammar the model must either make
+ * a real change or say none is needed; an answer that only repeats the original is reported as `unchanged`.
+ */
+export async function rewriteField(
   text: string,
   mode: "shorter" | "longer" | "improve" | "grammar" = "shorter",
   variant = 0
-): Promise<string> {
+): Promise<RewriteResult> {
   const plain = text
     .replace(/<[^>]+>/g, " ")
     .replace(/&amp;/gi, "&")
     .replace(/\s+/g, " ")
     .trim();
-  if (!plain) return text;
+  if (!plain) return { text, unchanged: true };
 
   const words = plain.split(/\s+/);
   const localFallback = () => rewriteFragment(plain, mode, variant);
@@ -117,12 +136,12 @@ export async function rewriteShorter(
     mode === "longer"
       ? "Make this one sentence longer without adding any number, percentage, or claim that is not in the original."
       : mode === "grammar"
-        ? "Fix grammar and spelling only. Do not add new claims."
+        ? 'Fix grammar and spelling only. Do not add new claims. If there is nothing to fix, return {"text":"","noChange":true}.'
         : mode === "improve"
-          ? "Rewrite as one resume bullet: start with a strong action verb and keep any numbers."
+          ? 'Improve this resume line so it is clearly better: start with a strong action verb, put the result or impact first, cut filler words, keep every fact and number, and never invent anything. The result must be noticeably different from the original. If the line is already strong and no real improvement is possible, return {"text":"","noChange":true} instead of repeating it.'
           : "Rewrite this shorter. One sentence, 12 words or fewer. Keep numbers.";
 
-  const ai = await generateJson<{ text?: string }>(
+  const ai = await generateJson<{ text?: string; noChange?: boolean }>(
     `${instruction}
 Return JSON: {"text":"..."}
 
@@ -131,16 +150,28 @@ ${plain}`,
     { text: localFallback() }
   );
 
-  const next = (ai?.text || "").trim();
-  if (!next || filler.test(next) || /with a measured/i.test(next)) return localFallback();
+  const canSayNone = mode === "improve" || mode === "grammar";
+  if (canSayNone && ai?.noChange === true) return { text: plain, unchanged: true };
+  let next = (ai?.text || "").trim();
+  if (!next || filler.test(next) || /with a measured/i.test(next)) next = localFallback();
   if (mode === "longer") {
     const invented = next.match(/\d[\d,]*(?:\.\d+)?%?/g) || [];
     const known = new Set(plain.match(/\d[\d,]*(?:\.\d+)?%?/g) || []);
-    if (invented.some((n) => !known.has(n))) return localFallback();
+    if (invented.some((n) => !known.has(n))) next = localFallback();
   }
-  if (mode === "shorter" && next.split(/\s+/).length >= words.length) return localFallback();
-  if ((mode === "grammar" || mode === "improve") && next === plain) return localFallback();
-  return next;
+  if (mode === "shorter" && next.split(/\s+/).length >= words.length) next = localFallback();
+  if (canSayNone && sameText(next, plain)) {
+    const local = localFallback();
+    if (local && !sameText(local, plain)) return { text: local, unchanged: false };
+    return { text: plain, unchanged: true };
+  }
+  if (sameText(next, plain)) return { text: plain, unchanged: true };
+  return { text: next, unchanged: false };
+}
+
+/** Back-compat: text only. */
+export async function rewriteShorter(text: string, mode: "shorter" | "longer" | "improve" | "grammar" = "shorter", variant = 0): Promise<string> {
+  return (await rewriteField(text, mode, variant)).text;
 }
 
 const ONLY_IF_TRUE = /only if (it.?s |it is |that.?s )?true|if (it.?s |it is )true for you/i;
