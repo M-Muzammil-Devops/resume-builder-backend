@@ -456,6 +456,8 @@ export interface ImproveSuggestion {
   fieldPath?: string;
   /** Human-readable place, e.g. Experience · Al Nafi · bullet 2 */
   locationLabel?: string;
+  /** BUG-1858: advice only (new tools, degrees, years). Shown with an "add only if true" note; never one-click applied. */
+  adviceOnly?: boolean;
 }
 
 export interface AtsResult {

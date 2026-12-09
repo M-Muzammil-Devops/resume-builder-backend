@@ -143,6 +143,14 @@ ${plain}`,
   return next;
 }
 
+const ONLY_IF_TRUE = /only if (it.?s |it is |that.?s )?true|if (it.?s |it is )true for you/i;
+export function onlyIfTrue(reason: string): string {
+  const r = String(reason ?? "").trim();
+  if (ONLY_IF_TRUE.test(r)) return r;
+  const base = r ? r.replace(/[.!]+$/, "") + ". " : "";
+  return `${base}Add it only if it is true for you.`.slice(0, 300);
+}
+
 export async function improveText(doc: ResumeDocument): Promise<ImproveSuggestion[]> {
   // Always start from local analysis tied to real resume text (never fake examples).
   const local = analyzeResume(doc);
@@ -151,13 +159,18 @@ export async function improveText(doc: ResumeDocument): Promise<ImproveSuggestio
     `Improve this resume. Return a JSON array of suggestions. Each item MUST quote original text that appears verbatim in the resume.
 Fields: id, category (spellcheck|wording|recommendation), severity (error|warning|info), original, suggestion, reason, sectionId (optional), locationLabel (optional).
 Max 8 items. Prefer spelling fixes, stronger verbs, and quantified bullets.
+Never invent facts. A recommendation that adds a tool, degree, certificate, employer or years of experience that the resume does not already show must say it is only for the candidate to add if it is true.
 
 Resume:
 ${resumePlainText(doc)}`,
     []
   );
 
-  const validated = filterValidSuggestions(doc, Array.isArray(ai) ? ai : []);
+  // BUG-1858: model recommendations can name tools or degrees the person never mentioned. They are shown as advice
+  // with an explicit "only if true" note and cannot be applied with one click.
+  const validated = filterValidSuggestions(doc, Array.isArray(ai) ? ai : []).map((s) =>
+    s.category === "recommendation" ? { ...s, adviceOnly: true, reason: onlyIfTrue(s.reason) } : s
+  );
   const seen = new Set(local.map((s) => `${s.category}:${s.original.toLowerCase()}`));
   const merged = [...local];
   for (const s of validated) {
