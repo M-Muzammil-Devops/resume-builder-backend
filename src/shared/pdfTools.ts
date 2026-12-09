@@ -107,7 +107,7 @@ export function normalizePdfToolSettings(raw: unknown): PdfToolSettings {
 export type PdfPlan = "free" | "pro" | "admin";
 export type PdfLimitCheck =
   | { ok: true }
-  | { ok: false; reason: "unknown" | "disabled" | "not_live" | "files" | "file_size" | "hourly" | "pro_feature"; message: string; limit?: number };
+  | { ok: false; reason: "unknown" | "disabled" | "not_live" | "files" | "file_size" | "hourly" | "daily" | "pro_feature"; message: string; limit?: number };
 
 /** Pure check used by POST /pdf-tools/usage (admins have no caps). */
 export function checkPdfTask(
