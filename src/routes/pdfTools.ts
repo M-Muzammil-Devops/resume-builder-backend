@@ -143,6 +143,8 @@ export async function pdfToolRoutes(app: FastifyInstance) {
   app.get("/pdf-tools/status", async () => {
     const settings = await getPdfToolSettings();
     return {
+      // `guest`: signed-out visitors may use the tools (PDF_GUEST_ENABLED + Turnstile secret); the pages then link to the public tool page instead of login.
+      guest: guestCfg().enabled,
       tools: Object.fromEntries(PDF_TOOL_DEFS.map((t) => [t.id, { live: t.live, enabled: Boolean(settings.tools[t.id]?.enabled) }])),
     };
   });

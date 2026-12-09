@@ -84,6 +84,7 @@ services:
         NEXT_PUBLIC_API_URL: http://127.0.0.1:${BACKEND_PORT:-4000}
         NEXT_PUBLIC_SITE_URL: ${APP_URL}
         NEXT_PUBLIC_GA_ID: ${NEXT_PUBLIC_GA_ID:-}
+        NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}   # Cloudflare Turnstile site key (public); empty = guest PDF tools show no widget
         GIT_SHA: ${FE_GIT_SHA:-}        # frontend SHA for /version.json: FE_GIT_SHA=$(git -C <frontend> rev-parse HEAD)
     image: resume-builder-frontend:${IMAGE_TAG:-latest}
     restart: unless-stopped
