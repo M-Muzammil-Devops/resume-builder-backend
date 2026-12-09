@@ -90,9 +90,31 @@ export function readDeviceCookie(header: string | undefined): string | null {
 // ------------------------------------------------------------------ QA preview (flag still off for everyone else)
 
 const QA_COOKIE = "rb_gqa";
-const qaToken = () => (process.env.PDF_GUEST_QA_TOKEN ?? "").trim();
+/**
+ * QA token: PDF_GUEST_QA_TOKEN (>= 16 chars) valid until PDF_GUEST_QA_TOKEN_EXPIRES (ISO date or epoch ms). Fails closed:
+ * no expiry, a bad date or a past date = no QA access. Rotate by writing a new token + expiry to .env and restarting.
+ */
+export const QA_MAX_TTL_MS = 7 * 24 * 3_600_000;
+export function qaExpiresAt(now = Date.now()): number {
+  const raw = (process.env.PDF_GUEST_QA_TOKEN_EXPIRES ?? "").trim();
+  if (!raw) return 0;
+  const t = /^\d{10,}$/.test(raw) ? Number(raw) : Date.parse(raw);
+  if (!Number.isFinite(t) || t <= now) return 0;
+  return Math.min(t, now + QA_MAX_TTL_MS);
+}
+const qaToken = () => {
+  const t = (process.env.PDF_GUEST_QA_TOKEN ?? "").trim();
+  return t.length >= 16 && qaExpiresAt() > 0 ? t : "";
+};
+
+/**
+ * Cloudflare's documented always-pass Turnstile TEST keys. Used ONLY for a request that carries a valid, unexpired QA
+ * token (header or QA cookie), so the automated QA browser can pass the widget. Everyone else gets the real keys.
+ */
+export const TURNSTILE_TEST_SITE_KEY = "1x00000000000000000000AA";
+export const TURNSTILE_TEST_SECRET = "1x0000000000000000000000000000000AA";
 /** Cookie value that proves "this browser opened the QA link": HMAC of the token, so changing/removing the token revokes it. */
-const qaCookieValue = () => (qaToken().length >= 16 ? hmac("qa", qaToken()) : "");
+const qaCookieValue = () => (qaToken().length >= 16 ? hmac("qa", `${qaToken()}|${process.env.PDF_GUEST_QA_TOKEN_EXPIRES ?? ""}`) : "");
 
 function cookieValue(header: string | undefined, name: string): string {
   for (const part of (header ?? "").split(";")) {
@@ -118,7 +140,8 @@ export function qaTokenMatches(candidate: unknown): boolean {
 }
 export function qaSetCookie(reply: FastifyReply) {
   const secure = env.isProd || /^https:/i.test(env.appUrl || "");
-  reply.header("Set-Cookie", `${QA_COOKIE}=${qaCookieValue()}; Path=${env.apiPublicPath}; Max-Age=43200; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`);
+  const maxAge = Math.max(0, Math.min(43200, Math.floor((qaExpiresAt() - Date.now()) / 1000)));
+  reply.header("Set-Cookie", `${QA_COOKIE}=${qaCookieValue()}; Path=${env.apiPublicPath}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`);
 }
 
 /**
@@ -178,11 +201,13 @@ export function verifyGrant(token: string | undefined, now = Date.now()): GrantP
 export type TurnstileResult = { ok: true } | { ok: false; reason: "missing" | "invalid" | "unavailable" };
 
 /** Server-side Siteverify. Fails closed: a network error or a non-200 answer is "unavailable", never a pass. */
-export async function verifyTurnstile(token: unknown, ip: string, fetchImpl: typeof fetch = fetch): Promise<TurnstileResult> {
+export async function verifyTurnstile(token: unknown, ip: string, fetchImpl: typeof fetch = fetch, opts: { qa?: boolean } = {}): Promise<TurnstileResult> {
   const cfg = guestCfg();
   if (typeof token !== "string" || token.length < 10 || token.length > 2048) return { ok: false, reason: "missing" };
+  // The test secret only for a caller that proved a valid QA token (checked by the route with qaAllowed()).
+  const qa = opts.qa === true;
   try {
-    const body = new URLSearchParams({ secret: cfg.turnstileSecret, response: token });
+    const body = new URLSearchParams({ secret: qa ? TURNSTILE_TEST_SECRET : cfg.turnstileSecret, response: token });
     if (ip) body.set("remoteip", ip);
     const res = await fetchImpl("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
       method: "POST",
@@ -192,6 +217,8 @@ export async function verifyTurnstile(token: unknown, ip: string, fetchImpl: typ
     if (!res.ok) return { ok: false, reason: "unavailable" };
     const j = (await res.json()) as { success?: boolean; hostname?: string; action?: string };
     if (!j.success) return { ok: false, reason: "invalid" };
+    // Test-key answers carry a placeholder hostname/action; the QA token already proved who this is.
+    if (qa) return { ok: true };
     // The token must have been issued for our site and for this widget action (a token from another site is rejected).
     if (j.hostname && cfg.turnstileHostnames.length && !cfg.turnstileHostnames.includes(String(j.hostname).toLowerCase())) return { ok: false, reason: "invalid" };
     if (j.action && j.action !== cfg.turnstileAction) return { ok: false, reason: "invalid" };
@@ -273,6 +300,11 @@ export async function releaseGuestTask(eventId: string, deviceHash: string) {
 }
 
 /** Single use: true only for the first caller. */
+/** Server tools: store the real (streamed) size of the guest upload, not the size the browser claimed at /guest/start. */
+export async function recordGuestBytes(eventId: string, deviceHash: string, bytes: number) {
+  await prisma.pdfGuestEvent.updateMany({ where: { id: eventId, deviceHash }, data: { bytes: Math.min(2_000_000_000, Math.max(0, Math.floor(bytes))) } }).catch(() => undefined);
+}
+
 export async function spendGrant(eventId: string, deviceHash: string, tool: string): Promise<boolean> {
   const r = await prisma.pdfGuestEvent.updateMany({ where: { id: eventId, deviceHash, tool, consumedAt: null }, data: { consumedAt: new Date() } });
   return r.count === 1;

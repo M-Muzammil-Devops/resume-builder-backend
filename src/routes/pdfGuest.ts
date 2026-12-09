@@ -3,7 +3,7 @@ import { z } from "zod";
 import { prisma } from "../prisma";
 import { hitLimit } from "../lib/loginGuard";
 import { getPdfToolSettings } from "../lib/pdfToolSettings";
-import { guestCfg, guestEnabledFor, guestFrom, hashIp, qaAllowed, qaSetCookie, qaTokenMatches, guestUsage, purgeGuestEvents, releaseGuestTask, reserveGuestTask, signGrant, verifyTurnstile } from "../lib/pdfGuest";
+import { guestCfg, guestEnabledFor, guestFrom, hashIp, qaAllowed, qaSetCookie, qaTokenMatches, guestUsage, purgeGuestEvents, releaseGuestTask, reserveGuestTask, signGrant, verifyTurnstile, TURNSTILE_TEST_SITE_KEY, qaExpiresAt } from "../lib/pdfGuest";
 import { PDF_TOOL_DEFS, PDF_TOOL_FEATURES } from "../shared/pdfTools";
 
 const HOUR = 3_600_000;
@@ -45,7 +45,8 @@ export async function pdfGuestRoutes(app: FastifyInstance) {
     const k = (request.query as { k?: unknown } | undefined)?.k;
     if (!qaTokenMatches(k) || !guestCfg().turnstileSecret) return reply.code(404).send({ error: "Not found" });
     qaSetCookie(reply);
-    return { ok: true, qa: true, note: "Guest PDF tools are on for this browser for 12 hours." };
+    const until = new Date(Math.min(Date.now() + 12 * HOUR, qaExpiresAt())).toISOString();
+    return { ok: true, qa: true, until, note: "Guest PDF tools (with the Turnstile test key) are on for this browser until the time above (max 12 hours, never past the QA token expiry)." };
   });
 
   /** Same shape as GET /pdf-tools/limits (plan "guest") plus the daily counter. `{ enabled: false }` while the feature is off. */
@@ -59,7 +60,8 @@ export async function pdfGuestRoutes(app: FastifyInstance) {
     return {
       enabled: true,
       // Only for QA requests while the public flag is still off: lets QA confirm the visitor IP is the real one (not a Cloudflare address).
-      ...(!cfg.enabled && qaAllowed(request) ? { qa: { preview: true, ipHash8: hashIp(request.ip || "").slice(0, 8) } } : {}),
+      // QA only (valid, unexpired QA token): the IP check and Cloudflare's always-pass TEST site key for the widget.
+      ...(qaAllowed(request) ? { qa: { preview: !cfg.enabled, ipHash8: hashIp(request.ip || "").slice(0, 8) }, turnstileSiteKey: TURNSTILE_TEST_SITE_KEY } : {}),
       plan: "guest",
       daily: { limit: usage.limit, used: usage.used, remaining: usage.remaining, resetInSec: usage.resetInSec },
       features: { editText: { proOnly: settings.features.editTextProOnly, allowed: !settings.features.editTextProOnly } },
@@ -115,7 +117,7 @@ export async function pdfGuestRoutes(app: FastifyInstance) {
     if (files.some((f) => f.size > maxMb * MB)) return blocked("file_size", `Without an account, files can be up to ${maxMb} MB. A free account allows bigger files.`, maxMb);
 
     // Bot check before a slot is spent. A failed check never counts against the visitor's quota.
-    const ts = await verifyTurnstile(turnstileToken, request.ip);
+    const ts = await verifyTurnstile(turnstileToken, request.ip, fetch, { qa: qaAllowed(request) });
     if (!ts.ok) {
       if (ts.reason === "unavailable") return reply.code(503).header("Retry-After", "30").send({ error: "The security check is unavailable. Please try again in a moment.", code: "TURNSTILE_UNAVAILABLE" });
       return reply.code(403).send({ error: "We could not confirm you are human. Reload the page and try again.", code: "TURNSTILE_FAILED" });

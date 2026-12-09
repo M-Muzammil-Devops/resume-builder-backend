@@ -7,7 +7,7 @@ import { z } from "zod";
 import { prisma } from "../prisma";
 import { adminGuard } from "../lib/adminAuth";
 import { hitLimit } from "../lib/loginGuard";
-import { freeDailyTasks, guestCfg, guestEnabledFor, hashDevice, readDeviceCookie, releaseGuestTask, spendGrant, takeGuestServerSlot, verifyGrant } from "../lib/pdfGuest";
+import { freeDailyTasks, guestCfg, guestEnabledFor, hashDevice, readDeviceCookie, recordGuestBytes, releaseGuestTask, spendGrant, takeGuestServerSlot, verifyGrant } from "../lib/pdfGuest";
 import { auditAdmin } from "../lib/adminAudit";
 import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
@@ -413,6 +413,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
         if (!officeMagicOk(path.extname(input).slice(1), await sniff(input))) throw new PdfServerError(415, "UNSUPPORTED_FORMAT", "This file does not look like the type its name says.");
       }
       if (eventId) await prisma.pdfToolEvent.update({ where: { id: eventId }, data: { bytes: size } });
+      if (guest) await recordGuestBytes(guest.eventId, guest.deviceHash, size);
 
       let out: string;
       let note = "";
