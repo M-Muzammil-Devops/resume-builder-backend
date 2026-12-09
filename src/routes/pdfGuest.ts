@@ -3,7 +3,7 @@ import { z } from "zod";
 import { prisma } from "../prisma";
 import { hitLimit } from "../lib/loginGuard";
 import { getPdfToolSettings } from "../lib/pdfToolSettings";
-import { guestCfg, guestFrom, guestUsage, purgeGuestEvents, releaseGuestTask, reserveGuestTask, signGrant, verifyTurnstile } from "../lib/pdfGuest";
+import { guestCfg, guestEnabledFor, guestFrom, hashIp, qaAllowed, qaSetCookie, qaTokenMatches, guestUsage, purgeGuestEvents, releaseGuestTask, reserveGuestTask, signGrant, verifyTurnstile } from "../lib/pdfGuest";
 import { PDF_TOOL_DEFS, PDF_TOOL_FEATURES } from "../shared/pdfTools";
 
 const HOUR = 3_600_000;
@@ -38,16 +38,28 @@ export async function pdfGuestRoutes(app: FastifyInstance) {
     if (timer) clearInterval(timer);
   });
 
+
+  /** QA preview: open this link once in a browser (…/pdf-tools/guest/qa?k=<token>) to switch guest mode on for that browser only. */
+  app.get("/pdf-tools/guest/qa", async (request, reply) => {
+    if (hitLimit(`pdfg:qa:${request.ip}`, 20, HOUR)) return reply.code(429).send({ error: "Too many requests.", code: "RATE_LIMITED" });
+    const k = (request.query as { k?: unknown } | undefined)?.k;
+    if (!qaTokenMatches(k) || !guestCfg().turnstileSecret) return reply.code(404).send({ error: "Not found" });
+    qaSetCookie(reply);
+    return { ok: true, qa: true, note: "Guest PDF tools are on for this browser for 12 hours." };
+  });
+
   /** Same shape as GET /pdf-tools/limits (plan "guest") plus the daily counter. `{ enabled: false }` while the feature is off. */
   app.get("/pdf-tools/guest/limits", async (request, reply) => {
     const cfg = guestCfg();
-    if (!cfg.enabled) return { enabled: false };
+    if (!guestEnabledFor(request)) return { enabled: false };
     const ip = request.ip || "unknown";
     if (hitLimit(`pdfg:limits:${ip}`, 120, HOUR)) return reply.code(429).header("Retry-After", "60").send({ error: "Too many requests. Slow down.", code: "RATE_LIMITED" });
     const guest = guestFrom(request, reply);
     const [settings, usage] = await Promise.all([getPdfToolSettings(), guestUsage(guest)]);
     return {
       enabled: true,
+      // Only for QA requests while the public flag is still off: lets QA confirm the visitor IP is the real one (not a Cloudflare address).
+      ...(!cfg.enabled && qaAllowed(request) ? { qa: { preview: true, ipHash8: hashIp(request.ip || "").slice(0, 8) } } : {}),
       plan: "guest",
       daily: { limit: usage.limit, used: usage.used, remaining: usage.remaining, resetInSec: usage.resetInSec },
       features: { editText: { proOnly: settings.features.editTextProOnly, allowed: !settings.features.editTextProOnly } },
@@ -79,7 +91,7 @@ export async function pdfGuestRoutes(app: FastifyInstance) {
    */
   app.post("/pdf-tools/guest/start", async (request, reply) => {
     const cfg = guestCfg();
-    if (!cfg.enabled) return reply.code(403).send({ error: "PDF tools without an account are not available right now. Please sign in.", code: "GUEST_DISABLED" });
+    if (!guestEnabledFor(request)) return reply.code(403).send({ error: "PDF tools without an account are not available right now. Please sign in.", code: "GUEST_DISABLED" });
     const ip = request.ip || "unknown";
     if (hitLimit(`pdfg:start:${ip}`, cfg.startsPerHourIp, HOUR)) return reply.code(429).header("Retry-After", "300").send({ error: "Too many requests. Please try again in a few minutes.", code: "RATE_LIMITED" });
     const parsed = startSchema.safeParse(request.body);
@@ -136,7 +148,7 @@ export async function pdfGuestRoutes(app: FastifyInstance) {
 
   /** A browser task that failed: give the slot back (own device only, within 10 minutes, a few per day). */
   app.post<{ Params: { id: string } }>("/pdf-tools/guest/usage/:id/failed", async (request, reply) => {
-    if (!guestCfg().enabled) return reply.code(403).send({ error: "Not available.", code: "GUEST_DISABLED" });
+    if (!guestEnabledFor(request)) return reply.code(403).send({ error: "Not available.", code: "GUEST_DISABLED" });
     const guest = guestFrom(request, reply);
     if (hitLimit(`pdfg:refund:${guest.deviceHash}`, 5, 24 * HOUR)) return reply.code(429).send({ error: "Too many failed tasks today; this one still counts.", code: "PDF_TASK_REFUND_LIMIT" });
     const id = String(request.params.id || "").slice(0, 64);

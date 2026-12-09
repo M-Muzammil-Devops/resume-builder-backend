@@ -7,7 +7,7 @@ import { z } from "zod";
 import { prisma } from "../prisma";
 import { adminGuard } from "../lib/adminAuth";
 import { hitLimit } from "../lib/loginGuard";
-import { freeDailyTasks, guestCfg, hashDevice, readDeviceCookie, releaseGuestTask, spendGrant, takeGuestServerSlot, verifyGrant } from "../lib/pdfGuest";
+import { freeDailyTasks, guestCfg, guestEnabledFor, hashDevice, readDeviceCookie, releaseGuestTask, spendGrant, takeGuestServerSlot, verifyGrant } from "../lib/pdfGuest";
 import { auditAdmin } from "../lib/adminAudit";
 import { exportPlanOf } from "../lib/exportSettings";
 import { getPdfToolSettings, savePdfToolSettings } from "../lib/pdfToolSettings";
@@ -120,7 +120,7 @@ export async function pdfToolRoutes(app: FastifyInstance) {
   async function runAuth(request: FastifyRequest<{ Params: { tool: string } }>, reply: FastifyReply) {
     if (request.headers.authorization) return app.authenticate(request, reply);
     const deny = (code: string, error: string, status = 401) => reply.code(status).send({ error, code });
-    if (!guestCfg().enabled) return deny("UNAUTHORIZED", "Unauthorized");
+    if (!guestEnabledFor(request)) return deny("UNAUTHORIZED", "Unauthorized");
     const grant = verifyGrant(typeof request.headers["x-pdf-grant"] === "string" ? (request.headers["x-pdf-grant"] as string) : undefined);
     const device = readDeviceCookie(request.headers.cookie);
     if (!grant || !device || hashDevice(device) !== grant.d || grant.t !== request.params.tool) {
@@ -140,11 +140,11 @@ export async function pdfToolRoutes(app: FastifyInstance) {
    * BUG-1517: public on/off state of every tool (no sign-in), for the static /tools pages and the
    * tool screens. The run routes refuse a switched-off tool on their own (PDF_TOOL_UNAVAILABLE).
    */
-  app.get("/pdf-tools/status", async () => {
+  app.get("/pdf-tools/status", async (request) => {
     const settings = await getPdfToolSettings();
     return {
       // `guest`: signed-out visitors may use the tools (PDF_GUEST_ENABLED + Turnstile secret); the pages then link to the public tool page instead of login.
-      guest: guestCfg().enabled,
+      guest: guestEnabledFor(request),
       tools: Object.fromEntries(PDF_TOOL_DEFS.map((t) => [t.id, { live: t.live, enabled: Boolean(settings.tools[t.id]?.enabled) }])),
     };
   });

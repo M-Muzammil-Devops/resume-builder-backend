@@ -87,6 +87,50 @@ export function readDeviceCookie(header: string | undefined): string | null {
   return null;
 }
 
+// ------------------------------------------------------------------ QA preview (flag still off for everyone else)
+
+const QA_COOKIE = "rb_gqa";
+const qaToken = () => (process.env.PDF_GUEST_QA_TOKEN ?? "").trim();
+/** Cookie value that proves "this browser opened the QA link": HMAC of the token, so changing/removing the token revokes it. */
+const qaCookieValue = () => (qaToken().length >= 16 ? hmac("qa", qaToken()) : "");
+
+function cookieValue(header: string | undefined, name: string): string {
+  for (const part of (header ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return "";
+}
+
+/** True for a request that carries the QA header (X-Pdf-Guest-Qa) or the QA cookie. Always false without PDF_GUEST_QA_TOKEN. */
+export function qaAllowed(request: FastifyRequest): boolean {
+  const t = qaToken();
+  if (t.length < 16) return false;
+  const h = request.headers["x-pdf-guest-qa"];
+  if (typeof h === "string" && h.length <= 200 && safeEq(h, t)) return true;
+  const c = cookieValue(request.headers.cookie, QA_COOKIE);
+  const want = qaCookieValue();
+  return Boolean(c && want && c.length <= 200 && safeEq(c, want));
+}
+export function qaTokenMatches(candidate: unknown): boolean {
+  const t = qaToken();
+  return t.length >= 16 && typeof candidate === "string" && candidate.length <= 200 && safeEq(candidate, t);
+}
+export function qaSetCookie(reply: FastifyReply) {
+  const secure = env.isProd || /^https:/i.test(env.appUrl || "");
+  reply.header("Set-Cookie", `${QA_COOKIE}=${qaCookieValue()}; Path=${env.apiPublicPath}; Max-Age=43200; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`);
+}
+
+/**
+ * Guest mode for THIS request: on for everybody when PDF_GUEST_ENABLED=1, otherwise only for QA (header or cookie) while a
+ * Turnstile secret exists. Without the secret it is always off (fail closed).
+ */
+export function guestEnabledFor(request: FastifyRequest): boolean {
+  const c = guestCfg();
+  if (!c.turnstileSecret) return false;
+  return c.enabled || qaAllowed(request);
+}
+
 export type Guest = { deviceId: string; deviceHash: string; ipHash: string; ip: string };
 
 /** Resolves the guest and sets the signed cookie when it is missing or forged (HttpOnly, Secure in production, Lax). */

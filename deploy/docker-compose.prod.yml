@@ -85,6 +85,7 @@ services:
         NEXT_PUBLIC_SITE_URL: ${APP_URL}
         NEXT_PUBLIC_GA_ID: ${NEXT_PUBLIC_GA_ID:-}
         NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}   # Cloudflare Turnstile site key (public); empty = guest PDF tools show no widget
+        NEXT_PUBLIC_PDF_GUEST_COPY: ${NEXT_PUBLIC_PDF_GUEST_COPY:-}   # 1 at go-live: page/OG copy says "no sign-up needed"
         GIT_SHA: ${FE_GIT_SHA:-}        # frontend SHA for /version.json: FE_GIT_SHA=$(git -C <frontend> rev-parse HEAD)
     image: resume-builder-frontend:${IMAGE_TAG:-latest}
     restart: unless-stopped
