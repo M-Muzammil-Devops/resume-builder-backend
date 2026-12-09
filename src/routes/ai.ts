@@ -5,10 +5,11 @@ import { JD_MAX, JD_MIN, buildPrompt, cacheKeyFor, localTailor, tailorLines, val
 import { jobDescriptionRejection } from "../ats/engine";
 import { cacheGet, cacheSet } from "../lib/redis";
 import { prisma } from "../prisma";
+import { AI_DAILY, aiPaidOnly, aiTierOf } from "../lib/aiAccess";
 import type { ResumeDocument } from "../shared";
 
 /** A3 "Tailor to a job": real Gemini runs per user per UTC day. Cached answers cost nothing, so they are free. */
-export const JD_DAILY = { free: 3, pro: 30, admin: 100 } as const;
+export const JD_DAILY = AI_DAILY;
 export const JD_PER_MINUTE = 4;
 const JD_CACHE_TTL = 24 * 60 * 60;
 const JD_DEADLINE_MS = 25_000;
@@ -110,6 +111,16 @@ export async function aiRoutes(app: FastifyInstance) {
   app.addHook("onRequest", async (request, reply) => {
     await app.authenticate(request, reply);
     if (reply.sent) return reply;
+    // Free accounts get no AI at all: 402 AI_PAID_ONLY before any validation, cache or Gemini call. /ai/access only reports the tier.
+    if (request.url.split("?")[0] === "/ai/access") return;
+    const tier = await aiTierOf(request.user.userId, request.user.role);
+    if (tier === "free") return aiPaidOnly(reply);
+  });
+
+  /** What the editor needs to show or lock the AI buttons. */
+  app.get("/ai/access", async (request) => {
+    const tier = await aiTierOf(request.user.userId, request.user.role);
+    return { tier, paid: tier !== "free", dailyLimit: AI_DAILY[tier] };
   });
 
   /**

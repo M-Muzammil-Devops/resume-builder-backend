@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { coverLetterAi } from "../ai/gemini";
+import { aiTierOf } from "../lib/aiAccess";
 import { generateAndSaveLetter } from "../lib/coverLetterService";
 import { stableJson } from "../lib/coverLetterGen";
 import { planSaveDenied } from "../lib/planGate";
@@ -258,7 +259,7 @@ export async function resumeRoutes(app: FastifyInstance) {
       const existingLetter = await prisma.coverLetter.findUnique({ where: { resumeId: id } });
       return { resume: toDoc(updated), coverLetter: existingLetter };
     }
-    const { letter } = await generateAndSaveLetter(prisma, coverLetterAi, {
+    const { letter } = await generateAndSaveLetter(prisma, (await aiTierOf(request.user.userId, request.user.role)) === "free" ? null : coverLetterAi, {
       userId: request.user.userId,
       resume: updated,
       input: { tone: body.tone, targetRole: body.targetRole, targetCompany: body.targetCompany, jobDescription: body.jobDescription },

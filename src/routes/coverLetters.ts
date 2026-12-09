@@ -11,6 +11,7 @@ import {
 } from "../lib/coverLetterInput";
 import { publicError } from "../lib/httpErrors";
 import { coverLetterAi } from "../ai/gemini";
+import { aiTierOf } from "../lib/aiAccess";
 import { letterDocx, letterFacts, letterHtml, letterText, type LetterDoc } from "../lib/coverLetterGen";
 import { generateAndSaveLetter, type LetterAi, type LetterDb } from "../lib/coverLetterService";
 import { pdfFromHtml } from "../lib/letterPdf";
@@ -33,7 +34,11 @@ function pageSizeOf(design: unknown): "A4" | "US Letter" {
 export async function coverLetterRoutes(app: FastifyInstance, opts: CoverLetterRouteOptions = {}) {
   const db = (opts.db ?? prisma) as LetterDb;
   const renderPdf = opts.pdf ?? pdfFromHtml;
-  const ai: LetterAi = opts.ai === undefined ? coverLetterAi : opts.ai;
+  /** Free accounts get the template letter (no Gemini). Tests inject their own ai. */
+  async function aiFor(userId: string, role?: string): Promise<LetterAi> {
+    if (opts.ai !== undefined) return opts.ai;
+    return (await aiTierOf(userId, role)) === "free" ? null : coverLetterAi;
+  }
 
   async function ownResume(userId: string, resumeId: string | null | undefined) {
     if (!resumeId) return true;
@@ -82,7 +87,7 @@ export async function coverLetterRoutes(app: FastifyInstance, opts: CoverLetterR
       }
       await db.resume.update({ where: { id: resume.id }, data: { isComplete: true } });
     }
-    const { letter, source } = await generateAndSaveLetter(db, ai, { userId, resume, input });
+    const { letter, source } = await generateAndSaveLetter(db, await aiFor(userId, request.user.role), { userId, resume, input });
     return reply.code(201).send({ coverLetter: letter, source, resume: { id: resume.id, isComplete: true } });
   });
 
@@ -102,7 +107,7 @@ export async function coverLetterRoutes(app: FastifyInstance, opts: CoverLetterR
     });
     if (!resume) return reply.code(404).send({ error: "Resume not found" });
     const body = parsed.data;
-    const { letter, source } = await generateAndSaveLetter(db, ai, {
+    const { letter, source } = await generateAndSaveLetter(db, await aiFor(userId, request.user.role), {
       userId,
       resume,
       input: {

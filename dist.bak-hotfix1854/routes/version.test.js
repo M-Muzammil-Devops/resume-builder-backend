@@ -1,0 +1,43 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+const node_test_1 = require("node:test");
+const strict_1 = __importDefault(require("node:assert/strict"));
+const node_fs_1 = require("node:fs");
+const node_os_1 = require("node:os");
+const node_path_1 = __importDefault(require("node:path"));
+const fastify_1 = __importDefault(require("fastify"));
+const version_1 = require("./version");
+(0, node_test_1.test)("GET /version: backend SHA + build time, frontend best effort, no-store", async () => {
+    const d = (0, node_fs_1.mkdtempSync)(node_path_1.default.join((0, node_os_1.tmpdir)(), "ver-"));
+    (0, node_fs_1.writeFileSync)(node_path_1.default.join(d, "version.json"), JSON.stringify({ sha: "0123456789abcdef0123456789abcdef01234567", builtAt: "2026-11-30T19:00:00.000Z", dirty: false }));
+    const fe = (0, fastify_1.default)();
+    fe.get("/version.json", async () => ({ sha: "89abcdef0123", builtAt: "2026-11-30T19:01:00.000Z", secret: "x" }));
+    await fe.listen({ port: 0, host: "127.0.0.1" });
+    const port = fe.server.address().port;
+    const app = (0, fastify_1.default)();
+    await app.register(version_1.versionRoutes, { file: node_path_1.default.join(d, "version.json"), frontendUrl: `http://127.0.0.1:${port}/version.json` });
+    const r = await app.inject({ method: "GET", url: "/version" });
+    strict_1.default.equal(r.statusCode, 200);
+    strict_1.default.equal(r.headers["cache-control"], "no-store");
+    const j = r.json();
+    strict_1.default.equal(j.be.sha, "0123456789abcdef0123456789abcdef01234567");
+    strict_1.default.equal(j.be.builtAt, "2026-11-30T19:00:00.000Z");
+    strict_1.default.deepEqual(j.fe, { sha: "89abcdef0123", builtAt: "2026-11-30T19:01:00.000Z" });
+    strict_1.default.equal(JSON.stringify(j).includes("secret"), false);
+    await app.close();
+    await fe.close();
+});
+(0, node_test_1.test)("GET /version: bad or missing files give 'unknown', never file contents", async () => {
+    const d = (0, node_fs_1.mkdtempSync)(node_path_1.default.join((0, node_os_1.tmpdir)(), "ver-"));
+    (0, node_fs_1.writeFileSync)(node_path_1.default.join(d, "version.json"), JSON.stringify({ sha: "not a sha; DATABASE_URL=x" }));
+    const app = (0, fastify_1.default)();
+    await app.register(version_1.versionRoutes, { file: node_path_1.default.join(d, "version.json"), frontendUrl: "http://127.0.0.1:9/version.json" });
+    const j = (await app.inject({ method: "GET", url: "/version" })).json();
+    strict_1.default.equal(j.be.sha, "unknown");
+    strict_1.default.equal(j.fe, null);
+    strict_1.default.equal(JSON.stringify(j).includes("DATABASE_URL"), false);
+    await app.close();
+});
