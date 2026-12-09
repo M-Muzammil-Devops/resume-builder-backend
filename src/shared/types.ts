@@ -358,7 +358,12 @@ export type ResumeSection =
   | IndustryExpertiseSection
   | MyTimeSection;
 
+/** Plan A one-tap looks (Design & Font). */
+export type LookId = "classic" | "compact" | "modern" | "spacious" | "ats" | "skills-first";
+
 export interface ResumeDesign {
+  /** Plan A: the one-tap look last applied (unset = the template's own look). */
+  lookId?: LookId;
   accentColor: string;
   /** Dark structural color: name, section titles, underlines (outer ring in color picker) */
   inkColor?: string;
