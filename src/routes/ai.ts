@@ -120,7 +120,12 @@ export async function aiRoutes(app: FastifyInstance) {
   /** What the editor needs to show or lock the AI buttons. */
   app.get("/ai/access", async (request) => {
     const tier = await aiTierOf(request.user.userId, request.user.role);
-    return { tier, paid: tier !== "free", dailyLimit: AI_DAILY[tier] };
+    const dailyLimit = AI_DAILY[tier];
+    // The daily count is the AI job-tailoring runs (UTC day). Free never runs AI, so it skips the query.
+    const used = tier === "free" ? 0 : Math.min(dailyLimit, await jdUsedToday(request.user.userId));
+    const next = utcDayStart();
+    next.setUTCDate(next.getUTCDate() + 1);
+    return { tier, paid: tier !== "free", dailyLimit, used, remaining: Math.max(0, dailyLimit - used), resetsAt: next.toISOString() };
   });
 
   /**

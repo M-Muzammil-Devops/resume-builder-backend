@@ -12,6 +12,7 @@ const users: Record<string, { role: Role; plan: string }> = {
 };
 (prisma as any).user = { findUnique: async ({ where }: any) => users[where.id] ?? null };
 (prisma as any).resume = { findFirst: async () => null };
+(prisma as any).usageEvent = { count: async () => 4 };
 
 async function app() {
   const a = Fastify();
@@ -34,7 +35,8 @@ test("Free: every AI route answers 402 AI_PAID_ONLY before validation, cache or 
     assert.equal(b.upgrade, true);
   }
   const acc = await a.inject({ method: "GET", url: "/ai/access", headers: { "x-uid": "free" } });
-  assert.deepEqual(acc.json(), { tier: "free", paid: false, dailyLimit: 0 });
+  const fa = acc.json();
+  assert.equal(fa.tier, "free"); assert.equal(fa.paid, false); assert.equal(fa.dailyLimit, 0); assert.equal(fa.remaining, 0); assert.equal(fa.used, 0);
   await a.close();
 });
 
@@ -46,7 +48,9 @@ test("Pro and admin pass the gate (their own validation answers) and report 30 /
       assert.notEqual(r.statusCode, 402, `${uid} ${url}`);
     }
   }
-  assert.deepEqual((await a.inject({ method: "GET", url: "/ai/access", headers: { "x-uid": "pro" } })).json(), { tier: "pro", paid: true, dailyLimit: 30 });
-  assert.deepEqual((await a.inject({ method: "GET", url: "/ai/access", headers: { "x-uid": "admin" } })).json(), { tier: "admin", paid: true, dailyLimit: 100 });
+  const pa = (await a.inject({ method: "GET", url: "/ai/access", headers: { "x-uid": "pro" } })).json();
+  assert.equal(pa.tier, "pro"); assert.equal(pa.dailyLimit, 30); assert.equal(pa.used, 4); assert.equal(pa.remaining, 26); assert.ok(Date.parse(pa.resetsAt) > Date.now());
+  const ad = (await a.inject({ method: "GET", url: "/ai/access", headers: { "x-uid": "admin" } })).json();
+  assert.equal(ad.tier, "admin"); assert.equal(ad.dailyLimit, 100); assert.equal(ad.remaining, 96);
   await a.close();
 });
