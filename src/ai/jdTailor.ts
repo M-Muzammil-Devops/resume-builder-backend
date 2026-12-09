@@ -126,7 +126,7 @@ Return JSON only:
  "lines": [{"id": "B1", "text": "rewritten line"}],
  "skillsToAdd": [skills from the job that the resume already proves elsewhere but does not list in Skills],
  "missingKeywords": [important job keywords the resume does not show at all],
- "tips": [up to 4 short, specific tips about what to add, each saying "only if true" where it adds something new]}
+ "tips": [up to 4 short tips. Years of experience, tools (for example Jira) and methods (for example Agile or Scrum) that appear only in the job post are never facts about the candidate: word them as "Add X only if it is true for you"]}
 
 Candidate headline: ${headline || "(none)"}
 Current skills: ${skills.join(", ") || "(none)"}
@@ -223,6 +223,17 @@ export function localTailor(content: unknown, jd: string): TailorResult {
   };
 }
 
+/**
+ * Anything that comes from the job post (years of experience, tools like Jira, methods like Agile/Scrum) is only
+ * ever a prompt to add what is already true. A tip that does not say so gets the sentence appended.
+ */
+const CONDITIONAL = /\bonly if\b|\bif (it'?s|it is|that'?s|this is) true\b|\bif you (really |actually )?(have|know|use|used|did|do)\b/i;
+export function framedTip(tip: string): string {
+  const t = clean(tip);
+  if (CONDITIONAL.test(t)) return t;
+  return `${t.replace(/[.!]+$/, "")}. Add it only if it's true for you.`.slice(0, 260);
+}
+
 /** Merge the model's JSON into the local result, keeping only proposals that pass every guard. */
 export function validateAi(content: unknown, jd: string, ai: unknown, local: TailorResult): TailorResult {
   if (!isRec(ai)) return local;
@@ -253,7 +264,7 @@ export function validateAi(content: unknown, jd: string, ai: unknown, local: Tai
   const skillsToAdd = [...new Map([...local.skillsToAdd.skills, ...aiSkills].map((k) => [k.toLowerCase(), k])).values()].slice(0, 10);
   const aiMissing = strList(ai.missingKeywords, 15).filter((k) => keywordMatches(jd, k) && !keywordMatches(plain, k));
   const missing = [...new Map([...local.missingKeywords, ...aiMissing].map((k) => [k.toLowerCase(), k])).values()].slice(0, 15);
-  const tips = strList(ai.tips, 4, 220).filter((t) => !/https?:|<|>/.test(t));
+  const tips = strList(ai.tips, 4, 220).filter((t) => !/https?:|<|>/.test(t)).map(framedTip);
   return {
     ...local,
     source: changes.length || aiSkills.length || tips.length ? "ai" : "fallback",
