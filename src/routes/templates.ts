@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { TEMPLATES } from "../shared";
 import { prisma } from "../prisma";
+import { isPremiumTemplate } from "../lib/planAccess";
 
 export async function templateRoutes(app: FastifyInstance) {
   app.get("/templates", async (request) => {
@@ -10,7 +11,9 @@ export async function templateRoutes(app: FastifyInstance) {
         where: department ? { department } : undefined,
         orderBy: { name: "asc" },
       });
-      if (rows.length) return { templates: rows };
+      // One Pro list for the catalog and the save gate (planAccess): the code list wins over a stale DB flag.
+      const known = new Set(TEMPLATES.map((t) => t.id));
+      if (rows.length) return { templates: rows.map((r) => (known.has(r.id) ? { ...r, isPremium: isPremiumTemplate(r.id) } : r)) };
     } catch {
       // DB may be empty before seed
     }

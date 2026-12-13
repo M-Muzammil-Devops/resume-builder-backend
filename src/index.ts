@@ -29,6 +29,7 @@ import { coverLetterRoutes } from "./routes/coverLetters";
 import { adminActivityRoutes, trackingRoutes } from "./routes/activity";
 import { adminPdfRoutes, publicTemplateSettingsRoutes } from "./routes/adminPdf";
 import { adminPdfToolRoutes, pdfToolRoutes } from "./routes/pdfTools";
+import { pdfGuestRoutes } from "./routes/pdfGuest";
 import { startJobSweeper } from "./lib/pdfServer";
 import { audioRoutes } from "./routes/audio";
 import { contactRoutes } from "./routes/contact";
@@ -183,6 +184,7 @@ async function main() {
   await app.register(contactRoutes);
   // PDF Tools: plan limits + usage records (tools run in the browser; no PDF is uploaded).
   await app.register(pdfToolRoutes);
+  await app.register(pdfGuestRoutes);
   await app.register(adminPdfToolRoutes, { prefix: "/admin" });
   // Public site status (Admin Settings): brand name, sign-ups open, maintenance banner. No secrets.
   app.get("/site/status", async (_request, reply) => {

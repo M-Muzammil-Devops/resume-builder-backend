@@ -52,6 +52,7 @@ const DESIGN_KEYS = [
   "accentColor", "inkColor", "fontFamily", "fontSize", "lineHeight", "pageMargins", "sectionSpacing",
   "columnLayout", "background", "showBranding", "pageSize", "headerStyle", "photoPosition",
   "titlePlacement", "sectionHeadingStyle", "contactLayout", "entryLayout", "headerMonogram", "listColumns", "density",
+  "marginXIn", "marginYIn", "headerAlign", "dateAlign", "locationAlign", "skillsArrangement", "lookId",
 ];
 
 /** Keys whose value is an image source, validated by safeImageUrl instead of the text rules. */
@@ -276,6 +277,15 @@ export const designSchema = z
     headerMonogram: z.boolean(),
     listColumns: z.number().int().min(1).max(4),
     density: z.enum(["comfortable", "compact"]),
+    // Editor Page Setup (inches) and Alignments & Layouts.
+    marginXIn: z.number().finite().min(0.25).max(1.5),
+    marginYIn: z.number().finite().min(0.25).max(1.5),
+    headerAlign: z.enum(["left", "center", "right"]),
+    dateAlign: z.enum(["left", "right"]),
+    locationAlign: z.enum(["left", "right"]),
+    skillsArrangement: z.enum(["comma", "comma-list", "columns"]),
+    // Plan A one-tap look.
+    lookId: z.enum(["classic", "compact", "modern", "spacious", "ats", "skills-first"]),
   })
   .partial();
 

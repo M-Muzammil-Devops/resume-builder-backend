@@ -176,6 +176,24 @@ model PdfToolEvent {
   @@index([createdAt])
 }
 
+/// Guest (signed-out) PDF tool tasks: one row per started task, counted per device cookie and per IP over a
+/// rolling 24 h. Only HMAC hashes are stored (no raw IP, no cookie value, no file name or content). Purged after 3 days.
+model PdfGuestEvent {
+  id         String    @id @default(cuid())
+  deviceHash String
+  ipHash     String
+  tool       String
+  files      Int       @default(1)
+  bytes      Int       @default(0)
+  createdAt  DateTime  @default(now())
+  /// Server tools: set when the single-use upload grant is spent.
+  consumedAt DateTime?
+
+  @@index([deviceHash, createdAt])
+  @@index([ipHash, createdAt])
+  @@index([createdAt])
+}
+
 /// Key/value admin settings (e.g. "export" = PDF export settings).
 model AppSetting {
   key       String   @id

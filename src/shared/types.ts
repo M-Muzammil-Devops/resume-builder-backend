@@ -358,7 +358,12 @@ export type ResumeSection =
   | IndustryExpertiseSection
   | MyTimeSection;
 
+/** Plan A one-tap looks (Design & Font). */
+export type LookId = "classic" | "compact" | "modern" | "spacious" | "ats" | "skills-first";
+
 export interface ResumeDesign {
+  /** Plan A: the one-tap look last applied (unset = the template's own look). */
+  lookId?: LookId;
   accentColor: string;
   /** Dark structural color: name, section titles, underlines (outer ring in color picker) */
   inkColor?: string;
@@ -389,12 +394,20 @@ export interface ResumeDesign {
   listColumns?: 1 | 2 | 3 | 4;
   /** "compact": tighter entry padding, no dotted dividers (dense one-page templates). */
   density?: "comfortable" | "compact";
+  marginXIn?: number;
+  marginYIn?: number;
+  headerAlign?: "left" | "center" | "right";
+  dateAlign?: "left" | "right";
+  locationAlign?: "left" | "right";
+  skillsArrangement?: "comma" | "comma-list" | "columns";
 }
 
 export interface ResumeContent {
   sections: ResumeSection[];
   /** BUG-1240b: field path -> untouched sample value (see sampleMarks.ts). */
   sampleFields?: Record<string, string>;
+  /** Editor Rearrange: sections kept but left off the page and every export. */
+  hiddenSectionIds?: string[];
   leftColumnIds: string[];
   rightColumnIds: string[];
 }
@@ -443,6 +456,8 @@ export interface ImproveSuggestion {
   fieldPath?: string;
   /** Human-readable place, e.g. Experience · Al Nafi · bullet 2 */
   locationLabel?: string;
+  /** BUG-1858: advice only (new tools, degrees, years). Shown with an "add only if true" note; never one-click applied. */
+  adviceOnly?: boolean;
 }
 
 export interface AtsResult {

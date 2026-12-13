@@ -18,12 +18,13 @@ export function normalizePageSize(size: unknown): "A4" | "US Letter" {
  * "wide-right" layouts, otherwise the left (single column layouts read left then right).
  */
 export function resolveColumns(
-  content: Pick<ResumeContent, "sections" | "leftColumnIds" | "rightColumnIds">,
+  content: Pick<ResumeContent, "sections" | "leftColumnIds" | "rightColumnIds"> & { hiddenSectionIds?: unknown },
   columnLayout?: ColumnLayout | string
 ): { left: string[]; right: string[] } {
   const sections = Array.isArray(content.sections) ? content.sections : [];
   const known = new Set(sections.filter((s) => s && s.type !== "header").map((s) => String(s.id)));
-  const seen = new Set<string>();
+  // Hidden sections (editor Rearrange) are never placed in any export.
+  const seen = new Set<string>(Array.isArray(content.hiddenSectionIds) ? content.hiddenSectionIds.map(String) : []);
   const keep = (ids: unknown) =>
     (Array.isArray(ids) ? ids : []).map(String).filter((id) => {
       if (!known.has(id) || seen.has(id)) return false;

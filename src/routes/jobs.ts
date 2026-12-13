@@ -257,7 +257,16 @@ export async function jobRoutes(app: FastifyInstance, opts: JobRouteOptions = {}
     const job = await db.job.findUnique({ where: { id } });
     // Custom tracker cards are private to their owner.
     if (!job || job.source === "custom" || job.department === "Custom") return reply.code(404).send({ error: "Not found" });
-    return { job };
+    // BUG-1823: public fields only (same shape as the list); no active/createdAt/dedupeKey/externalId/fetchedAt.
+    const j = job as unknown as Record<string, unknown> & { tags?: string[]; keywords?: string[]; niceKeywords?: string[]; source?: string };
+    return {
+      job: {
+        id: j.id, title: j.title, company: j.company, location: j.location, remote: j.remote,
+        department: j.department ?? (Array.isArray(j.tags) ? j.tags[0] : undefined), description: j.description, applyUrl: j.applyUrl,
+        salary: j.salary ?? null, tags: Array.isArray(j.tags) ? j.tags : [],
+        keywords: [...(j.keywords ?? []), ...(j.niceKeywords ?? [])].slice(0, 12), source: j.source, postedAt: j.postedAt,
+      },
+    };
   });
 
   // ---- Tracker ---------------------------------------------------------------

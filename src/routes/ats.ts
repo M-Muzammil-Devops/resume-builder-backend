@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
@@ -5,6 +6,7 @@ import { analyzeAllAts, analyzeAts, jobDescriptionRejection, type AtsPlatform } 
 import { analyzeAdvancedAts, buildModel } from "../ats/advanced";
 import { rewriteForAts, type RewriteAi } from "../ats/rewrite";
 import { atsKeywordsAi, atsRewriteAi } from "../ai/gemini";
+import { aiTierOf, type AiTier } from "../lib/aiAccess";
 import { prisma } from "../prisma";
 import type { ResumeDocument } from "../shared";
 
@@ -13,6 +15,8 @@ export type AtsRouteOptions = {
   db?: Pick<PrismaClient, "resume">;
   /** null = never call Gemini (deterministic engine only). */
   ai?: { rewrite: RewriteAi; keywords: ((jd: string) => Promise<string[] | null>) | null } | null;
+  /** Tests inject a tier; production reads the account. Free accounts never reach Gemini (AI is paid-only). */
+  aiTier?: (userId: string, role?: string) => Promise<AiTier>;
 };
 
 const analyzeBody = z
@@ -56,9 +60,14 @@ const MAX_BODY_CHARS = 120_000;
 
 /** Fast, local ATS parse — no Gemini, no heavy CPU. Optional auth for sync; FE can run locally.
  *  Batch 3: + POST /ats/analyze (4-layer Advanced ATS Checker) and POST /ats/rewrite (Fix with AI), both JWT. */
+const KW_CACHE_MAX = 300;
+const KW_CACHE_TTL_MS = 30 * 60_000;
+const kwCache = new Map<string, { list: string[]; exp: number }>();
+
 export async function atsRoutes(app: FastifyInstance, opts: AtsRouteOptions = {}) {
   const db = (opts.db ?? prisma) as Pick<PrismaClient, "resume">;
   const ai = opts.ai === undefined ? { rewrite: atsRewriteAi as RewriteAi, keywords: atsKeywordsAi } : opts.ai;
+  const tierOf = opts.aiTier ?? (opts.ai !== undefined ? async () => "pro" as AiTier : aiTierOf);
   const analyzeLimited = limiter(60);
   const rewriteLimited = limiter(30);
 
@@ -88,11 +97,24 @@ export async function atsRoutes(app: FastifyInstance, opts: AtsRouteOptions = {}
       if (rejection) return reply.code(422).send({ error: rejection, code: "JD_REJECTED" });
     }
     let aiKeywords: string[] | null = null;
-    if (jd && ai?.keywords) {
-      try {
-        aiKeywords = await ai.keywords(jd);
-      } catch {
-        aiKeywords = null;
+    // Free accounts: the rule-based engine only (no Gemini keyword extraction).
+    const paid = jd && ai?.keywords ? (await tierOf(userId, request.user.role)) !== "free" : false;
+    if (jd && ai?.keywords && paid) {
+      // BUG-1837: the keyword list for one job description is cached, so a re-check after editing skips the AI call.
+      const key = createHash("sha256").update(jd).digest("hex");
+      const hit = kwCache.get(key);
+      if (hit && hit.exp > Date.now()) {
+        aiKeywords = hit.list;
+      } else {
+        try {
+          aiKeywords = await ai.keywords(jd);
+        } catch {
+          aiKeywords = null;
+        }
+        if (aiKeywords) {
+          if (kwCache.size >= KW_CACHE_MAX) kwCache.delete(kwCache.keys().next().value as string);
+          kwCache.set(key, { list: aiKeywords, exp: Date.now() + KW_CACHE_TTL_MS });
+        }
       }
     }
     const result = analyzeAdvancedAts(content, { jobDescription: jd || null, targetRole: input.targetRole ?? null, aiKeywords });
@@ -107,7 +129,8 @@ export async function atsRoutes(app: FastifyInstance, opts: AtsRouteOptions = {}
     const row = await ownResume(userId, parsed.data.resumeId);
     if (!row) return reply.code(404).send({ error: "Resume not found" });
     const role = buildModel(row.content).headline || null;
-    const result = await rewriteForAts({ ...parsed.data, role }, ai?.rewrite ?? null);
+    const paidRewrite = ai?.rewrite ? (await tierOf(userId, request.user.role)) !== "free" : false;
+    const result = await rewriteForAts({ ...parsed.data, role }, paidRewrite ? (ai?.rewrite ?? null) : null);
     return result;
   });
 

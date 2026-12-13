@@ -107,11 +107,32 @@ function storedSampleMarks(value: unknown): Record<string, string> | null {
   return out;
 }
 
+/** Editor Rearrange: ids of sections that exist in this resume, plain ids only, at most 50. */
+function storedHiddenIds(raw: unknown, content: Record<string, unknown> | null): string[] | null {
+  if (!raw || typeof raw !== "object" || !content) return null;
+  const ids = (raw as Record<string, unknown>).hiddenSectionIds;
+  if (!Array.isArray(ids)) return null;
+  const known = new Set(
+    (Array.isArray(content.sections) ? content.sections : [])
+      .map((s) => (s && typeof s === "object" ? String((s as Record<string, unknown>).id ?? "") : ""))
+      .filter((id) => id && id !== "header")
+  );
+  const out: string[] = [];
+  for (const id of ids) {
+    if (typeof id !== "string" || !/^[\w-]{1,64}$/.test(id) || !known.has(id) || out.includes(id)) continue;
+    out.push(id);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
 /** BUG-402: every write path (PUT/POST resume, POST export) stores content through this. */
 export function storedResumeContent(value: unknown): object {
   const marks = storedSampleMarks(value);
   const content = syncHeaderLinks(cleanResumeValue(sanitizeValue(pruneResumeContent(value)))) as Record<string, unknown>;
   if (marks && content && typeof content === "object") content.sampleFields = marks;
+  const hidden = storedHiddenIds(value, content);
+  if (hidden && content && typeof content === "object") content.hiddenSectionIds = hidden;
   return content as object;
 }
 
