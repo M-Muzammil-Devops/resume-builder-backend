@@ -5,7 +5,7 @@
  * API contract: docs/slim-backend-api.md.
  */
 import Fastify, { type FastifyInstance } from "fastify";
-import type { Browser, BrowserContext } from "puppeteer";
+import type { Browser, BrowserContext } from "puppeteer-core";
 import { z } from "zod";
 import { PrintRenderError } from "../../lib/exportFormats";
 import { launchBrowser } from "../../render/browser";

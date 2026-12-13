@@ -6,7 +6,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { Page } from "puppeteer";
+import type { Page } from "puppeteer-core";
 import { PrintRenderError } from "../lib/exportFormats";
 import { originOf } from "../lib/urls";
 import { fontBase64 } from "./fonts";
