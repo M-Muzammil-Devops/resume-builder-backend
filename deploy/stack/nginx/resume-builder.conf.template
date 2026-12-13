@@ -1,0 +1,284 @@
+# -----------------------------------------------------------------------------
+# CVotter - HOST nginx site TEMPLATE  [DRAFT, cvotter-containerize 2026-12-13]
+# Rendered by setup-server.sh into /etc/nginx/sites-available/resume-builder (+ sites-enabled symlink).
+# Built from the LIVE /etc/nginx/sites-enabled/resume-builder of 2026-12-13 (which had drifted from
+# resume-builder-backend/deploy/nginx/resume-builder.conf: ZDT frontend upstream, limit_req, HTTP/2
+# upload buffers, proxy_next_upstream). Changes vs live:
+#   - rb_backend: backend A 127.0.0.1:4000 + backend B 127.0.0.1:4001 as "backup" (B only gets traffic
+#     when A refuses / fails, so in-memory state such as rate limits stays on one node)
+#   - /rb-api/* locations retry the other backend on connect error / timeout (non-idempotent requests
+#     are only retried when nothing was sent yet, which is nginx's default)
+#   - SSL lines are part of the template (certbot certonly --webroot), plus an ACME webroot location
+#   - optional loopback listener 127.0.0.1:4090 for frontend SSR -> API with the same failover
+# Placeholders: __SERVER_NAME__ (e.g. "cvotter.com www.cvotter.com"), __CERT_NAME__ (e.g. cvotter.com),
+#               __API_PRIMARY__ / __API_BACKUP__ (e.g. 127.0.0.1:4000 / 127.0.0.1:4001)
+# Needs: /etc/nginx/conf.d/cloudflare-realip.conf (defines zone rb_pdf_up), conf.d/rb-brotli.conf,
+#        /etc/nginx/snippets/rb-hide-headers.conf, libnginx-mod-http-brotli-filter/-static.
+# -----------------------------------------------------------------------------
+
+# Zero-downtime frontend (2026-12-10): two identical frontend containers (A :3000, B :3001).
+# A deploy restarts one at a time; a refused/failed connection is retried on the other one.
+upstream rb_frontend {
+    server 127.0.0.1:3000 max_fails=1 fail_timeout=5s;
+    server 127.0.0.1:3001 max_fails=1 fail_timeout=5s;
+    keepalive 16;
+}
+
+# API primary serves everything; the backup takes over while the primary restarts (be-deploy.sh).
+# Final state: primary 127.0.0.1:4000 (api A), backup 127.0.0.1:4001 (api-b).
+# Cutover stage C: primary 127.0.0.1:4001 (api-b, slim), backup 127.0.0.1:4000 (old systemd backend).
+upstream rb_backend {
+    server __API_PRIMARY__ max_fails=1 fail_timeout=5s;
+    server __API_BACKUP__ backup;
+    keepalive 16;
+}
+
+# WebSocket / upgrade support; an empty Connection header keeps upstream keepalive working.
+map $http_upgrade $rb_connection_upgrade {
+    default upgrade;
+    ''      '';
+}
+
+# The app's Content-Security-Policy contains "upgrade-insecure-requests". Over plain HTTP that makes
+# browsers fetch every script/style over https:// (which does not exist yet), so on http only that
+# directive is dropped. Over https the policy passes through unchanged.
+map $upstream_http_content_security_policy $rb_csp_noupgrade {
+    "~^(?<rb_csp_a>.*?);\s*upgrade-insecure-requests(?<rb_csp_b>.*)$" "$rb_csp_a$rb_csp_b";
+    default $upstream_http_content_security_policy;
+}
+# BUG-1720: long cache only for successful responses; 4xx/5xx (and redirects) from the static
+# locations are sent with no-store, so a missing file is not cached for a year / 30 days.
+map $status $rb_cc_immutable {
+    ~^(200|204|206|304)$ "public, max-age=31536000, immutable";
+    default              "no-store";
+}
+map $status $rb_cc_static {
+    ~^(200|204|206|304)$ "public, max-age=2592000, stale-while-revalidate=86400";
+    default              "no-store";
+}
+map $scheme $rb_csp {
+    https   $upstream_http_content_security_policy;
+    default $rb_csp_noupgrade;
+}
+
+server {
+    server_name __SERVER_NAME__;
+    server_tokens off;
+
+    # BUG-1626: small default; upload locations raise it and stream to the API.
+    client_max_body_size 2m;
+    client_body_timeout  3600s;
+    send_timeout         3600s;
+
+    # gzip (the distro nginx.conf may already say "gzip on"; repeating it here is allowed).
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;  # level 5 = good ratio for modest CPU (2 vCPU host)
+    gzip_min_length 512;
+    gzip_types text/plain text/css text/xml application/json application/javascript text/javascript
+               application/xml application/rss+xml application/manifest+json image/svg+xml font/ttf font/otf
+               application/wasm application/x-font-ttf application/vnd.ms-fontobject;
+
+    # Proxy defaults (inherited by every location below).
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $remote_addr;   # edge proxy: overwrite, do not trust client values
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host  $host;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $rb_connection_upgrade;
+    # QA run3 (10b): upstreams must not compress; nginx picks br > gzip (next.config.ts also sets compress: false).
+    proxy_set_header Accept-Encoding   "";
+    proxy_connect_timeout 10s;
+    proxy_send_timeout    300s;
+    proxy_read_timeout    300s;
+
+    # Security headers: upstream copies are hidden so each header is sent exactly once.
+    # HSTS comes from the Next.js app itself.
+    proxy_hide_header X-Powered-By;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header Referrer-Policy;
+    proxy_hide_header Permissions-Policy;
+    proxy_hide_header Content-Security-Policy;
+    add_header X-Frame-Options         "DENY" always;
+    add_header X-Content-Type-Options  "nosniff" always;
+    add_header Referrer-Policy         "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy      "camera=(), microphone=(), geolocation=()" always;
+    add_header Content-Security-Policy $rb_csp always;
+
+    location = /nginx-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # PDF server tools (BUG-1621 / BUG-1626): office conversion may take up to 120 s plus queue time,
+    # so 180 s timeouts here; uploads stream to the API (no nginx buffering), so an unauthenticated
+    # request is answered 401 by the API without nginx first storing the whole body. 101 MB = the
+    # admin upload cap (users: 10 / 50 MB, checked by the API while streaming).
+    location /rb-api/pdf-tools/run/ {
+        proxy_pass http://rb_backend/pdf-tools/run/;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        client_body_buffer_size 1m; # BUG-1752 HTTP/2 upload window
+        client_max_body_size 101m;
+        limit_req zone=rb_pdf_up burst=4 nodelay;
+        limit_req_status 429;
+        client_body_timeout 60s;
+        proxy_request_buffering off;
+        proxy_send_timeout 180s;
+        proxy_read_timeout 180s;
+        error_page 502 503 504 = @rb_api_unavailable;
+    }
+
+    # Digital signature (BUG-1665): streamed like the run route (BUG-1626).
+    location /rb-api/pdf-tools/sign/ {
+        proxy_pass http://rb_backend/pdf-tools/sign/;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        client_body_buffer_size 1m; # BUG-1752 HTTP/2 upload window
+        client_max_body_size 101m;
+        limit_req zone=rb_pdf_up burst=4 nodelay;
+        limit_req_status 429;
+        client_body_timeout 60s;
+        proxy_request_buffering off;
+        proxy_send_timeout 180s;
+        proxy_read_timeout 180s;
+        error_page 502 503 504 = @rb_api_unavailable;
+    }
+
+    # Admin uploads (landing templates: up to 3 x 25 MB), streamed (BUG-1626).
+    location /rb-api/admin/ {
+        proxy_pass http://rb_backend/admin/;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        client_body_buffer_size 1m; # BUG-1752 HTTP/2 upload window
+        client_max_body_size 80m;
+        proxy_request_buffering off;
+        error_page 502 503 504 = @rb_api_unavailable;
+    }
+
+    # API: /rb-api/<path> -> backend /<path>
+    location /rb-api/ {
+        proxy_pass http://rb_backend/;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        error_page 502 503 504 = @rb_api_unavailable;
+    }
+
+    # Same JSON shape the app's own proxy returns when the API is down.
+    location @rb_api_unavailable {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        return 503 '{"error":"The server is unavailable right now. Please try again shortly.","code":"UPSTREAM_UNAVAILABLE"}';
+    }
+
+    # Hashed Next.js build assets: cache for a year (add_header here replaces the server-level list,
+    # so the security headers are repeated).
+    location /_next/static/ {
+        proxy_pass http://rb_frontend;
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        proxy_hide_header Cache-Control;
+        include /etc/nginx/snippets/rb-hide-headers.conf;
+        add_header Cache-Control           $rb_cc_immutable always;
+        add_header X-Content-Type-Options  "nosniff" always;
+        add_header X-Frame-Options         "DENY" always;
+        add_header Referrer-Policy         "strict-origin-when-cross-origin" always;
+    }
+
+    # BUG-1710: /hb/<version>/ (HarfBuzz) and /pdfjs/pdf.worker.<version>.min.mjs carry their version in the
+    # path, so they are cached for a year like /_next/static.
+    location ~ ^/(hb/[0-9][0-9.]*/|pdfjs/pdf\.worker\.[0-9][0-9.]*\.min\.mjs$) {
+        proxy_pass http://rb_frontend;
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        proxy_hide_header Cache-Control;
+        include /etc/nginx/snippets/rb-hide-headers.conf;
+        add_header Cache-Control           $rb_cc_immutable always;
+        add_header X-Content-Type-Options  "nosniff" always;
+        add_header X-Frame-Options         "DENY" always;
+        add_header Referrer-Policy         "strict-origin-when-cross-origin" always;
+    }
+
+    # Static files copied from public/ (fonts, template previews, landing/tool/auth art): 30 days, revalidated
+    # by ETag afterwards. They are not content-hashed, so they are not "immutable".
+    # BUG-1620: FILES only (by extension). /tools/..., /auth/callback etc. are app pages and must keep
+    # the app's "private, no-cache" (they carry a per-request CSP nonce).
+    location ~* ^/(fonts|templates|landing|tools|auth)/.+\.(?:ttf|otf|woff2?|png|webp|jpe?g|gif|avif|svg|ico|mp3|webm|mp4|json|txt)$ {
+        proxy_pass http://rb_frontend;
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+        proxy_hide_header Cache-Control;
+        include /etc/nginx/snippets/rb-hide-headers.conf;
+        add_header Cache-Control           $rb_cc_static always;
+        add_header X-Content-Type-Options  "nosniff" always;
+        add_header X-Frame-Options         "DENY" always;
+        add_header Referrer-Policy         "strict-origin-when-cross-origin" always;
+    }
+
+    # Everything else: the Next.js app.
+    location / {
+        proxy_pass http://rb_frontend;
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+    }
+
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    ssl_certificate /etc/letsencrypt/live/__CERT_NAME__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__CERT_NAME__/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+}
+
+# HTTP: ACME challenges (certbot --webroot) + redirect to HTTPS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __SERVER_NAME__;
+    server_tokens off;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+    }
+    location = /nginx-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# Optional loopback-only API entry for the frontend's server-side calls (BACKEND_INTERNAL_URL=
+# http://127.0.0.1:4090): same A -> B failover as /rb-api/. Not reachable from outside (127.0.0.1).
+server {
+    listen 127.0.0.1:4090;
+    server_name _;
+    access_log off;
+    client_max_body_size 101m;
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    location / {
+        proxy_pass http://rb_backend;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+    }
+}
