@@ -92,7 +92,6 @@ async function overview(range: Range) {
     resumesPeriod,
     pdfPeriod,
     pdfTotal,
-    audioPeriod,
     contactPeriod,
     viewsPeriod,
     pathsTracked,
@@ -110,7 +109,6 @@ async function overview(range: Range) {
     prisma.resume.count({ where: { createdAt: { gte: since } } }),
     prisma.exportEvent.count({ where: { format: "pdf", createdAt: { gte: since } } }),
     prisma.exportEvent.count({ where: { format: "pdf" } }),
-    prisma.usageEvent.count({ where: { kind: "audio_job", createdAt: { gte: since } } }),
     prisma.contactMessage.count({ where: { createdAt: { gte: since } } }),
     prisma.pageView.count({ where: { createdAt: { gte: since } } }),
     prisma.pageView.groupBy({ by: ["path"], where: { createdAt: { gte: since } }, _count: { _all: true }, orderBy: { _count: { path: "desc" } }, take: 200 }),
@@ -213,7 +211,6 @@ async function overview(range: Range) {
       billingPlanSplit: plans,
       resumesCount: { total: resumesTotal, period: resumesPeriod },
       pdfExportsCount: { total: pdfTotal, period: pdfPeriod },
-      audioJobsCount: { period: audioPeriod },
       errorRate: { rate: reqTotal ? reqErrors / reqTotal : 0, errors: reqErrors, requests: reqTotal },
     },
     dailyTrend,
@@ -654,84 +651,6 @@ export async function adminV2Routes(app: FastifyInstance) {
     await prisma.adminTeamMember.delete({ where: { id } });
     await auditAdmin(request, "team.remove", "team", id, { email: member.email, role: member.role });
     return { ok: true };
-  });
-
-  // ---- Audio jobs (noise remover) -----------------------------------------
-  app.get("/audio-jobs", async (request) => {
-    const q = z
-      .object({
-        range: z.enum(["today", "7d", "30d", "90d", "all"]).optional(),
-        status: z.enum(["all", "queued", "processing", "done", "failed", "canceled"]).optional(),
-        search: z.string().max(200).optional(),
-        take: z.coerce.number().int().min(1).max(100).optional(),
-        skip: z.coerce.number().int().min(0).max(100000).optional(),
-      })
-      .parse(request.query);
-    const range = q.range ?? "30d";
-    const take = q.take ?? 25;
-    const skip = q.skip ?? 0;
-    const since = range === "all" ? null : rangeStart(range);
-    const term = (q.search ?? "").trim();
-    const where: Prisma.AudioJobWhereInput = {
-      ...(since ? { createdAt: { gte: since } } : {}),
-      ...(q.status && q.status !== "all" ? { status: q.status } : {}),
-      ...(term
-        ? {
-            OR: [
-              { userEmail: { contains: term, mode: "insensitive" } },
-              { id: { startsWith: term.toLowerCase() } },
-              { mode: { contains: term, mode: "insensitive" } },
-            ],
-          }
-        : {}),
-    };
-    const [rows, filtered, total, byStatus, minutes, inRange, first] = await Promise.all([
-      prisma.audioJob.findMany({ where, orderBy: { createdAt: "desc" }, take, skip }),
-      prisma.audioJob.count({ where }),
-      prisma.audioJob.count(),
-      prisma.audioJob.groupBy({ by: ["status"], _count: { _all: true } }),
-      prisma.audioJob.aggregate({ where: { status: "done" }, _sum: { durationSec: true } }),
-      since ? prisma.audioJob.count({ where: { createdAt: { gte: since } } }) : prisma.audioJob.count(),
-      prisma.audioJob.findFirst({ orderBy: { createdAt: "asc" }, select: { createdAt: true } }),
-    ]);
-    // Jobs from before the job log existed (only counted, no details).
-    const untracked = await prisma.usageEvent
-      .count({ where: { kind: "audio_job", ...(first ? { createdAt: { lt: first.createdAt } } : {}) } })
-      .catch(() => 0);
-    const count = (st: string) => byStatus.find((b) => b.status === st)?._count._all ?? 0;
-    return {
-      range,
-      summary: {
-        total,
-        completed: count("done"),
-        failed: count("failed"),
-        canceled: count("canceled"),
-        active: count("queued") + count("processing"),
-        minutesProcessed: Math.round(((minutes._sum.durationSec ?? 0) / 60) * 10) / 10,
-        inRange,
-        untracked,
-      },
-      jobs: rows.map((j) => ({
-        id: j.id,
-        userId: j.userId,
-        user: j.userEmail || null,
-        mode: j.mode,
-        strength: j.strength,
-        outputFormat: j.outputFormat,
-        inputExt: j.inputExt,
-        sizeBytes: j.sizeBytes,
-        durationSec: j.durationSec,
-        status: j.status,
-        errorCode: j.errorCode,
-        engine: j.engine,
-        processingMs: j.processingMs,
-        createdAt: j.createdAt,
-        finishedAt: j.finishedAt,
-      })),
-      total: filtered,
-      take,
-      skip,
-    };
   });
 
   // ---- Settings -------------------------------------------------------------

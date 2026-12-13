@@ -16,8 +16,6 @@ export const adminSettingsSchema = z.object({
   freeLimits: z.object({
     /** PDF exports per month for Free accounts (0 = unlimited). Live: export settings. */
     pdfExportsPerMonth: z.number().int().min(0).max(100000),
-    /** Audio minutes per month for Free accounts (0 = unlimited). */
-    audioMinutesPerMonth: z.number().int().min(0).max(100000),
     /** Resumes a Free account can keep (0 = unlimited). */
     maxResumes: z.number().int().min(0).max(1000),
     /** "Made with CVotter" footer on Free PDFs. Live: export settings. */
@@ -36,7 +34,7 @@ export const adminSettingsSchema = z.object({
 
 export type AdminSettings = z.infer<typeof adminSettingsSchema>;
 type StoredSettings = Omit<AdminSettings, "freeLimits"> & {
-  freeLimits: { audioMinutesPerMonth: number; maxResumes: number; maxSectionsForFreePdf: number; enforceFreeSectionLimit: boolean };
+  freeLimits: { maxResumes: number; maxSectionsForFreePdf: number; enforceFreeSectionLimit: boolean };
 };
 
 export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
@@ -44,7 +42,6 @@ export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
   supportEmail: "",
   freeLimits: {
     pdfExportsPerMonth: 5,
-    audioMinutesPerMonth: 20,
     maxResumes: 5,
     watermark: true,
     maxSectionsForFreePdf: DEFAULT_FREE_PDF_SECTION_LIMIT,
@@ -75,7 +72,6 @@ export function normalizeAdminSettings(raw: unknown, live?: { pdfExportsPerMonth
     supportEmail: pick(s.supportEmail, o.supportEmail, d.supportEmail),
     freeLimits: {
       pdfExportsPerMonth: live ? live.pdfExportsPerMonth : pick(f.pdfExportsPerMonth, fl.pdfExportsPerMonth, d.freeLimits.pdfExportsPerMonth),
-      audioMinutesPerMonth: pick(f.audioMinutesPerMonth, fl.audioMinutesPerMonth, d.freeLimits.audioMinutesPerMonth),
       maxResumes: pick(f.maxResumes, fl.maxResumes, d.freeLimits.maxResumes),
       watermark: live ? live.watermark : pick(f.watermark, fl.watermark, d.freeLimits.watermark),
       maxSectionsForFreePdf: pick(f.maxSectionsForFreePdf, fl.maxSectionsForFreePdf, d.freeLimits.maxSectionsForFreePdf),
@@ -109,7 +105,6 @@ export async function saveAdminSettings(input: AdminSettings): Promise<AdminSett
     siteName: clean.siteName,
     supportEmail: clean.supportEmail,
     freeLimits: {
-      audioMinutesPerMonth: clean.freeLimits.audioMinutesPerMonth,
       maxResumes: clean.freeLimits.maxResumes,
       maxSectionsForFreePdf: clean.freeLimits.maxSectionsForFreePdf,
       enforceFreeSectionLimit: clean.freeLimits.enforceFreeSectionLimit,

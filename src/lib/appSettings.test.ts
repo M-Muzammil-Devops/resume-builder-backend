@@ -11,12 +11,11 @@ test("admin settings: defaults when nothing is stored", () => {
 });
 
 test("admin settings: bad stored fields fall back one by one", () => {
-  const v = normalizeAdminSettings({ siteName: "", supportEmail: "nope", registrationOpen: false, freeLimits: { maxResumes: -1, audioMinutesPerMonth: 30 } });
+  const v = normalizeAdminSettings({ siteName: "", supportEmail: "nope", registrationOpen: false, freeLimits: { maxResumes: -1 } });
   assert.equal(v.siteName, "CVotter");
   assert.equal(v.supportEmail, "");
   assert.equal(v.registrationOpen, false);
   assert.equal(v.freeLimits.maxResumes, 5);
-  assert.equal(v.freeLimits.audioMinutesPerMonth, 30);
 });
 
 test("admin settings: live export values win for PDF limit and watermark", () => {

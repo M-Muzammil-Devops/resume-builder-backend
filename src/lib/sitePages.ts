@@ -4,7 +4,6 @@ import { PDF_TOOL_DEFS } from "../shared/pdfTools";
 export const SITE_PAGES = [
   "/",
   "/tools",
-  "/tools/audio-noise-remover",
   "/login",
   "/register",
   "/forgot-password",

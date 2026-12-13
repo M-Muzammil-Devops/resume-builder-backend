@@ -44,5 +44,5 @@ test("dashboard time helpers use PKT (UTC+5) days and find peak / quiet windows"
 test("settings: read with canRead, change with canSystem", () => {
   assert.deepEqual(permissionFor("GET", "/admin/settings"), ["canRead"]);
   assert.deepEqual(permissionFor("PATCH", "/admin/settings"), ["canRead", "canSystem"]);
-  assert.deepEqual(permissionFor("GET", "/admin/audio-jobs"), ["canRead"]);
+  assert.deepEqual(permissionFor("GET", "/admin/users"), ["canRead"]);
 });

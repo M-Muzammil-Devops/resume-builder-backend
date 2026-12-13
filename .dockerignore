@@ -19,16 +19,9 @@ tmp
 *.bak
 *.pem
 *.key
-# audio worker dev artifacts
-audio-worker/.venv
-audio-worker/**/__pycache__
-audio-worker/testdata
-audio-worker/test_*.py
-audio-worker/models/panns
 # unit / e2e tests are not part of the server image
 src/**/*.test.ts
 src/e2e
-src/lib/audio/testdata
 # deployment tooling (only the entrypoint is needed in the image)
 deploy/*
 !deploy/docker

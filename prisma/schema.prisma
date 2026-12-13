@@ -432,7 +432,7 @@ model ContactMessage {
   @@index([email])
 }
 
-/// Usage counters that have no table of their own (e.g. kind = "audio_job").
+/// Usage counters that have no table of their own (the retired Noise Remover wrote kind = "audio_job" rows).
 model UsageEvent {
   id        String   @id @default(cuid())
   kind      String
@@ -450,7 +450,7 @@ model RequestStat {
   updatedAt DateTime @updatedAt
 }
 
-/// One noise-remover job (row written when the job is queued, updated when it ends). Files are never stored here.
+/// LEGACY: one Noise Remover job. The feature was removed; no code reads or writes this table any more. It is kept so no data is lost. Files were never stored here.
 model AudioJob {
   id           String    @id
   userId       String?

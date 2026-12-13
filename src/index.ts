@@ -31,13 +31,10 @@ import { adminPdfRoutes, publicTemplateSettingsRoutes } from "./routes/adminPdf"
 import { adminPdfToolRoutes, pdfToolRoutes } from "./routes/pdfTools";
 import { pdfGuestRoutes } from "./routes/pdfGuest";
 import { startJobSweeper } from "./lib/pdfServer";
-import { audioRoutes } from "./routes/audio";
 import { contactRoutes } from "./routes/contact";
 import { adminV2Routes } from "./routes/adminV2";
 import { versionRoutes } from "./routes/version";
 import { countRequest, startRequestStats, stopRequestStats } from "./lib/requestStats";
-import { AudioService } from "./lib/audio/service";
-import { loadAudioConfig } from "./lib/audio/config";
 import { sweepSigningKeys } from "./lib/pdfSign";
 
 declare module "fastify" {
@@ -196,17 +193,6 @@ async function main() {
       maintenance: st.maintenance.enabled ? { enabled: true, message: st.maintenance.message } : { enabled: false, message: "" },
     };
   });
-
-  // Audio Noise Remover (DeepFilterNet3 worker, ffmpeg fallbacks). Temp files live
-  // outside uploads/ and are deleted after 1 hour. A missing ffmpeg only disables this tool.
-  const audio = new AudioService(loadAudioConfig(), app.log);
-  try {
-    await audio.init();
-  } catch (err) {
-    app.log.warn({ err: err instanceof Error ? err.message : String(err) }, "audio tool init failed");
-  }
-  app.addHook("onClose", async () => audio.close());
-  await app.register(audioRoutes, { service: audio });
 
   startRequestStats();
   app.addHook("onClose", async () => stopRequestStats());

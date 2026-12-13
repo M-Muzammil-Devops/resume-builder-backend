@@ -54,7 +54,7 @@ export async function userDashboardRoutes(app: FastifyInstance) {
     if (!user) return reply.code(401).send({ error: "Unauthorized" });
 
     const monthStart = startOfUtcMonth();
-    const [resumes, coverLetterCount, pdfThisMonth, pdfEver, audioRows, exportRows, audioRecent, exportSettings, resumeLimit] = await Promise.all([
+    const [resumes, coverLetterCount, pdfThisMonth, pdfEver, exportRows, exportSettings, resumeLimit] = await Promise.all([
       prisma.resume.findMany({
         where: { userId },
         orderBy: { updatedAt: "desc" },
@@ -63,22 +63,11 @@ export async function userDashboardRoutes(app: FastifyInstance) {
       prisma.coverLetter.count({ where: { userId } }),
       prisma.exportEvent.count({ where: { userId, format: "pdf", createdAt: { gte: monthStart } } }),
       prisma.exportEvent.count({ where: { userId, format: "pdf" } }),
-      prisma.audioJob.findMany({ where: { userId, status: "done", createdAt: { gte: monthStart } }, select: { durationSec: true } }).catch(() => []),
       prisma.exportEvent.findMany({ where: { userId }, orderBy: { createdAt: "desc" }, take: 6, select: { id: true, resumeId: true, format: true, pageSize: true, createdAt: true } }),
-      prisma.audioJob
-        .findMany({ where: { userId, status: "done" }, orderBy: { createdAt: "desc" }, take: 3, select: { id: true, mode: true, outputFormat: true, durationSec: true, createdAt: true } })
-        .catch(() => []),
       getExportSettings(),
       resumeLimitFor(user.role, user.plan),
     ]);
     const pdfSectionLimit = await pdfSectionLimitFor(user.role, user.plan);
-
-    let audioLimit = 0;
-    try {
-      audioLimit = exportPlanOf(user.role, user.plan) === "free" ? (await getAdminSettings()).freeLimits.audioMinutesPerMonth : 0;
-    } catch {
-      audioLimit = 0;
-    }
 
     const cards = resumes.map((r) => {
       const { score, checks, headline } = resumeReadiness(r.content, starterTexts(r.templateId));
@@ -112,16 +101,6 @@ export async function userDashboardRoutes(app: FastifyInstance) {
         pageSize: e.pageSize,
         createdAt: e.createdAt.toISOString(),
       })),
-      ...audioRecent.map((a) => ({
-        id: a.id,
-        kind: "audio" as const,
-        resumeId: null,
-        title: `Cleaned audio${a.outputFormat ? ` (.${a.outputFormat})` : ""}`,
-        format: a.outputFormat || "audio",
-        pageSize: null,
-        durationSec: a.durationSec ?? null,
-        createdAt: a.createdAt.toISOString(),
-      })),
     ]
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, 6);
@@ -135,7 +114,6 @@ export async function userDashboardRoutes(app: FastifyInstance) {
       bestScore: best,
       pdfExportsEver: pdfEver,
     });
-    const audioSeconds = audioRows.reduce((sum, a) => sum + (a.durationSec ?? 0), 0);
 
     reply.header("Cache-Control", "no-store");
     return {
@@ -147,8 +125,6 @@ export async function userDashboardRoutes(app: FastifyInstance) {
         resetsAt: startOfNextUtcMonth().toISOString(),
         pdfExportsUsed: pdfThisMonth,
         pdfExportsLimit: exportLimitFor(exportSettings, user.role, user.plan),
-        audioMinutesUsed: Math.round((audioSeconds / 60) * 10) / 10,
-        audioMinutesLimit: audioLimit,
         resumesUsed: resumes.length,
         resumesLimit: resumeLimit,
         /** Free plan: max sections for PDF download; 0 = unlimited (Pro, Admin, or switched off). */
