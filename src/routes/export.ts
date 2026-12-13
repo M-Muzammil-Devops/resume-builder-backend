@@ -23,7 +23,7 @@ import {
 } from "../lib/exportFormats";
 import { adminGuard, adminOf } from "../lib/adminAuth";
 import { auditAdmin } from "../lib/adminAudit";
-import { exportLimitFor, exportPlanOf, getExportSettings, startOfUtcMonth, type ExportSettings } from "../lib/exportSettings";
+import { exportLimitFor, exportLimitMessage, exportPlanOf, getExportSettings, startOfUtcMonth, type ExportSettings } from "../lib/exportSettings";
 import { DEFAULT_ADMIN_SETTINGS, getAdminSettings } from "../lib/appSettings";
 import { sectionLimitDecision, type SectionLimitBody } from "../lib/sectionGate";
 
@@ -685,7 +685,7 @@ async function exportLimitError(user: { userId: string; role?: string }, setting
     const used = await prisma.exportEvent.count({
       where: { userId: user.userId, format: "pdf", createdAt: { gte: startOfUtcMonth() } },
     });
-    return used >= limit ? `You have reached this month's limit of ${limit} PDF downloads on your plan.` : null;
+    return used >= limit ? exportLimitMessage(limit) : null;
   } catch {
     return null;
   }
