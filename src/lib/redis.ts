@@ -15,6 +15,18 @@ type RedisLike = {
 let client: RedisLike | null = null;
 let disabledReason = "REDIS_ENABLED=false";
 
+/** Shutdown: quit the connection (QUIT flushes pending replies), falling back to a hard disconnect. */
+export async function closeRedis(): Promise<void> {
+  const c = client as unknown as { quit?: () => Promise<unknown>; disconnect?: () => void } | null;
+  client = null;
+  if (!c) return;
+  try {
+    await Promise.race([c.quit?.(), new Promise((_, rej) => setTimeout(() => rej(new Error("quit timeout")), 2000))]);
+  } catch {
+    c.disconnect?.();
+  }
+}
+
 export function isRedisActive() {
   return Boolean(client);
 }

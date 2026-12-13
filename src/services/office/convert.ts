@@ -84,6 +84,23 @@ export async function sweepOfficeJobs(workDir: string, ageMs: number, now = Date
   return n;
 }
 
+const children = new Set<number>();
+
+/** Kills every running conversion (soffice and its helpers) in its own process group. */
+export function killOfficeProcesses(): number {
+  let n = 0;
+  for (const pid of children) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      n++;
+    } catch {
+      /* already gone */
+    }
+  }
+  children.clear();
+  return n;
+}
+
 function runCapped(cmd: string, args: string[], dir: string, timeoutMs: number): Promise<{ code: number | null; out: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, {
@@ -92,6 +109,7 @@ function runCapped(cmd: string, args: string[], dir: string, timeoutMs: number):
       stdio: ["ignore", "pipe", "pipe"],
       env: { HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp"), LANG: "C.UTF-8", SAL_USE_VCLPLUGIN: "svp", PATH: "/usr/local/bin:/usr/bin:/bin" },
     });
+    if (child.pid) children.add(child.pid);
     let out = "";
     let timedOut = false;
     const keep = (b: Buffer) => {
@@ -112,6 +130,7 @@ function runCapped(cmd: string, args: string[], dir: string, timeoutMs: number):
       resolve({ code: -1, out: String(err), timedOut });
     });
     child.on("close", (code) => {
+      if (child.pid) children.delete(child.pid);
       clearTimeout(timer);
       resolve({ code, out, timedOut });
     });

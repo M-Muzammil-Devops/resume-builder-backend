@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { BusyError, envNum, guardV1, jobLane, requireSecret, serviceLogger } from "../common";
-import { ConvertError, convertInJob, newOfficeJob, removeOfficeJob, sweepOfficeJobs, type ConvertConfig } from "./convert";
+import { ConvertError, convertInJob, killOfficeProcesses, newOfficeJob, removeOfficeJob, sweepOfficeJobs, type ConvertConfig } from "./convert";
 
 export type OfficeConfig = ConvertConfig & {
   secret: string;
@@ -39,7 +39,7 @@ export function officeConfigFromEnv(): OfficeConfig {
   };
 }
 
-export async function buildOfficeApp(cfg: OfficeConfig): Promise<{ app: FastifyInstance; close: () => Promise<void> }> {
+export async function buildOfficeApp(cfg: OfficeConfig): Promise<{ app: FastifyInstance; close: () => Promise<void>; force: () => void }> {
   const app = Fastify({ logger: serviceLogger(cfg.logLevel), bodyLimit: cfg.maxInputBytes });
   const lane = jobLane(cfg.concurrency, cfg.maxQueue, cfg.maxWaitMs);
   app.addContentTypeParser("application/octet-stream", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
@@ -89,5 +89,10 @@ export async function buildOfficeApp(cfg: OfficeConfig): Promise<{ app: FastifyI
     clearInterval(sweeper);
     await app.close();
   }
-  return { app, close };
+  /** After the drain timeout: drop open connections and kill running conversions. */
+  function force() {
+    app.server.closeAllConnections();
+    killOfficeProcesses();
+  }
+  return { app, close, force };
 }

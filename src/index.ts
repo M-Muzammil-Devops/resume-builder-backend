@@ -10,7 +10,9 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { accessJtiRevoked } from "./lib/authTokens";
 import { assertEnv, env } from "./config/env";
 import { prisma } from "./prisma";
-import { initRedis, redisStatus } from "./lib/redis";
+import { closeRedis, initRedis, redisStatus } from "./lib/redis";
+import { installShutdown } from "./lib/shutdown";
+import { killLiveBrowsers } from "./render/browser";
 import { ensureUploadDirs } from "./lib/uploads";
 import { registerErrorHandler } from "./lib/httpErrors";
 import { authRoutes } from "./routes/auth";
@@ -214,6 +216,22 @@ async function main() {
     { port: env.apiPort, redis: redisStatus().active, uploads: env.uploadDir },
     `API listening on http://0.0.0.0:${env.apiPort}`
   );
+
+  // SIGTERM / SIGINT: stop accepting, drain in-flight requests (SHUTDOWN_TIMEOUT_MS, default 25 s;
+  // onClose hooks stop the sweepers), then close Redis and Prisma and exit.
+  installShutdown({
+    name: "api",
+    log: (message, data) => app.log.info(data ?? {}, message),
+    close: async () => {
+      await app.close();
+      await closeRedis();
+      await prisma.$disconnect();
+    },
+    force: () => {
+      app.server.closeAllConnections();
+      killLiveBrowsers();
+    },
+  });
 }
 
 main().catch((err) => {

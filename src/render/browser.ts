@@ -10,10 +10,30 @@ export const CHROME_ARGS = ["--no-sandbox", "--disable-setuid-sandbox", "--disab
  * else a system Chrome or Chromium (/usr/bin/google-chrome, /usr/bin/chromium, ...), else the
  * puppeteer cache (see lib/chrome.ts).
  */
+const live = new Set<Browser>();
+
+/** Hard-kills every Chrome this process started (shutdown after the drain timeout). */
+export function killLiveBrowsers(): number {
+  let n = 0;
+  for (const b of live) {
+    try {
+      b.process()?.kill("SIGKILL");
+      n++;
+    } catch {
+      /* already gone */
+    }
+  }
+  live.clear();
+  return n;
+}
+
 export async function launchBrowser(resolve: () => string | undefined = resolveChromeExecutable): Promise<Browser> {
   const executablePath = resolve();
   // "Could not find Chrome" is what exportErrorBody turns into the public "renderer is not available" message.
   if (!executablePath) throw new Error("Could not find Chrome: set CHROME_PATH or PUPPETEER_EXECUTABLE_PATH to a Chrome/Chromium binary.");
   const puppeteer = await import("puppeteer-core");
-  return puppeteer.default.launch({ headless: true, executablePath, args: CHROME_ARGS });
+  const browser = await puppeteer.default.launch({ headless: true, executablePath, args: CHROME_ARGS });
+  live.add(browser);
+  browser.once("disconnected", () => live.delete(browser));
+  return browser;
 }

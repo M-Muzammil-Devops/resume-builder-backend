@@ -8,7 +8,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { Browser, BrowserContext } from "puppeteer-core";
 import { z } from "zod";
 import { PrintRenderError } from "../../lib/exportFormats";
-import { launchBrowser } from "../../render/browser";
+import { killLiveBrowsers, launchBrowser } from "../../render/browser";
 import { renderHtmlPdf } from "../../render/htmlPdf";
 import { renderResumePdf } from "../../render/resumePdf";
 import { BusyError, envNum, guardV1, jobLane, requireSecret, serviceLogger } from "../common";
@@ -86,7 +86,7 @@ function publicOriginOk(raw: string): boolean {
 
 class JobTimeout extends Error {}
 
-export async function buildRendererApp(cfg: RendererConfig): Promise<{ app: FastifyInstance; close: () => Promise<void> }> {
+export async function buildRendererApp(cfg: RendererConfig): Promise<{ app: FastifyInstance; close: () => Promise<void>; force: () => void }> {
   const app = Fastify({ logger: serviceLogger(cfg.logLevel), bodyLimit: cfg.bodyLimitBytes });
   const lane = jobLane(cfg.concurrency, cfg.maxQueue, cfg.maxWaitMs);
   let browser: Browser | null = null;
@@ -190,5 +190,11 @@ export async function buildRendererApp(cfg: RendererConfig): Promise<{ app: Fast
     if (b) await b.close().catch(() => undefined);
   }
 
-  return { app, close };
+  /** After the drain timeout: drop open connections and kill Chrome. */
+  function force() {
+    app.server.closeAllConnections();
+    killLiveBrowsers();
+  }
+
+  return { app, close, force };
 }
