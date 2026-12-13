@@ -27,6 +27,8 @@ fails the request with the existing public messages ("renderer is not available"
 | OFFICE_SECRET | | 32+ chars, same value as the runner's |
 | OFFICE_CLIENT_TIMEOUT_MS | 150000 | under the nginx 180 s with the 25 s lane wait |
 | FONTS_DIR | ../resume-builder-frontend/public/fonts (from the API cwd) | print fonts (font-fix commit) |
+| SHUTDOWN_TIMEOUT_MS | 25000 | SIGTERM/SIGINT: drain in-flight requests this long, then force-close and exit 1 |
+| CHROME_PATH / PUPPETEER_EXECUTABLE_PATH | auto (system Chrome/Chromium) | the API uses puppeteer-core: no bundled Chrome. Only needed when RENDERER_URL is unset |
 
 ### Renderer service (npm run start:renderer)
 | Var | Default | Notes |
@@ -57,6 +59,23 @@ fails the request with the existing public messages ("renderer is not available"
 | OFFICE_CONCURRENCY / OFFICE_MAX_QUEUE / OFFICE_MAX_WAIT_MS | 1 / 4 / 25000 | then 503 PDF_BUSY |
 | OFFICE_SWEEP_AGE_MS | 600000 | stale job folders removed at start and every 5 min |
 | OFFICE_ALLOW_ROOT | (unset) | the runner refuses to run as root unless 1 |
+
+## Shutdown
+
+The API, the renderer and the office runner handle SIGTERM and SIGINT the same way: stop accepting,
+let in-flight work finish for up to SHUTDOWN_TIMEOUT_MS (default 25000), close Chrome / Redis /
+Prisma, exit 0. If the drain is not finished in time they force-close connections, kill Chrome or
+LibreOffice and exit 1. Give the containers a stop grace period longer than that (e.g. 30 s).
+
+## Print origin (frontend, branch feat/slim-backend of the frontend clone)
+
+The renderer loads <RENDERER_ALLOWED_PRINT_ORIGINS>/print/<id>. The frontend CSP has
+upgrade-insecure-requests, and Chrome then upgrades the page's own http sub-resources to https
+(only loopback is exempt), so the print view only works through a loopback address. On the
+frontend instance the renderer talks to, set PRINT_ALLOW_HTTP_ORIGIN=1: the directive is dropped
+for /print/<id> only, and http://frontend-print:3000 works without print-proxy. Leave it unset on
+the public frontend. The print view's own /rb-api/... fetch is a same-origin browser request that
+the frontend forwards to API_INTERNAL_URL (set it on that instance to the API, e.g. http://backend:4000).
 
 ## Auth
 
