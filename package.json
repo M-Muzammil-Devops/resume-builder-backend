@@ -7,6 +7,7 @@
     "build": "tsc",
     "postbuild": "node scripts/write-version.mjs",
     "start": "node dist/index.js",
+    "start:renderer": "node dist/services/renderer/index.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy && prisma generate",
     "prisma:migrate:dev": "prisma migrate dev --name init",
