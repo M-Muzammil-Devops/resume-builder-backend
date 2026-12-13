@@ -15,6 +15,7 @@ import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { ServiceError, callServiceToFile, officeService, type RemoteService } from "./serviceClient";
 
 export class PdfServerError extends Error {
   status: number;
@@ -52,7 +53,9 @@ export const pdfServerCfg = {
 
 export function serverToolsReady(): { qpdf: boolean; office: boolean } {
   const wrapperOk = !pdfServerCfg.officeWrapper || existsSync(pdfServerCfg.officeWrapper);
-  return { qpdf: existsSync(pdfServerCfg.qpdf), office: existsSync(pdfServerCfg.soffice) && wrapperOk };
+  // Slim backend: with OFFICE_URL the office runner converts, so no local soffice is needed.
+  const office = officeService() ? true : existsSync(pdfServerCfg.soffice) && wrapperOk;
+  return { qpdf: existsSync(pdfServerCfg.qpdf), office };
 }
 
 /**
@@ -330,9 +333,51 @@ export function officeMagicOk(ext: string, head: Buffer): boolean {
   return false;
 }
 
+/** Office runner codes -> the same errors (and words) the local conversion gives. */
+const OFFICE_REMOTE_ERRORS: Record<string, [number, string]> = {
+  CONVERT_TIMEOUT: [422, "This file took too long to convert. Try a smaller file."],
+  ENCRYPTED: [422, "This file is password-protected. Remove the password in Office first."],
+  CONVERT_FAILED: [422, "This file could not be converted. It may be damaged or password-protected."],
+  UNSUPPORTED_FORMAT: [415, "This file does not look like the type its name says."],
+  EMPTY_FILE: [422, "The file is empty."],
+  PDF_BUSY: [503, "The converter is busy right now. Please try again in a minute."],
+};
+
+/** Slim backend: Word / Excel to PDF in the office runner (OFFICE_URL). Writes the PDF to out. */
+async function officeRemote(service: RemoteService, input: string, out: string): Promise<void> {
+  const ext = path.extname(input).slice(1).toLowerCase();
+  try {
+    await callServiceToFile(
+      {
+        service,
+        path: "/v1/convert",
+        body: await fs.readFile(input),
+        contentType: "application/octet-stream",
+        headers: { "x-file-ext": ext },
+        maxBytes: pdfServerCfg.outMaxMb * 1024 * 1024,
+      },
+      out
+    );
+  } catch (err) {
+    if (!(err instanceof ServiceError)) throw err;
+    if (err.code === "SERVICE_TIMEOUT") throw new PdfServerError(422, "CONVERT_TIMEOUT", OFFICE_REMOTE_ERRORS.CONVERT_TIMEOUT[1]);
+    if (err.code === "RESPONSE_TOO_LARGE" || err.code === "OUTPUT_TOO_LARGE") throw TOO_BIG();
+    const known = OFFICE_REMOTE_ERRORS[err.code];
+    if (known) throw new PdfServerError(known[0], err.code, known[1]);
+    log.warn({ code: err.code, status: err.status }, "office runner call failed");
+    throw new PdfServerError(503, "CONVERTER_UNAVAILABLE", "The converter is not available right now. Please try again in a minute.");
+  }
+}
+
 export async function officeToPdf(dir: string, input: string): Promise<string> {
   const outDir = path.join(dir, "out");
   await fs.mkdir(outDir, { mode: 0o700 });
+  const remote = officeService();
+  if (remote) {
+    const remoteOut = path.join(outDir, path.parse(input).name + ".pdf");
+    await officeLane.run(() => officeRemote(remote, input, remoteOut));
+    return remoteOut;
+  }
   const w = pdfServerCfg.officeWrapper;
   const r = await officeLane.run(() =>
     w
