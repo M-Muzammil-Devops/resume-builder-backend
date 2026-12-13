@@ -41,7 +41,7 @@ export const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
   siteName: "CVotter",
   supportEmail: "",
   freeLimits: {
-    pdfExportsPerMonth: 4,
+    pdfExportsPerMonth: 5,
     maxResumes: 5,
     watermark: true,
     maxSectionsForFreePdf: DEFAULT_FREE_PDF_SECTION_LIMIT,

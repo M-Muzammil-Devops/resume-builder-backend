@@ -20,12 +20,12 @@ test("export limits per plan", () => {
   assert.equal(startOfUtcMonth(new Date("2026-11-24T10:00:00Z")).toISOString(), "2026-11-01T00:00:00.000Z");
 });
 
-test("BUG-1887 the default Free limit is 4 PDF exports per calendar month; Pro and Admin are unaffected", () => {
-  assert.deepEqual(DEFAULT_EXPORT_SETTINGS.maxExports, { free: 4, pro: 0 });
+test("BUG-1887 the default Free limit is 5 PDF exports per calendar month; Pro and Admin are unaffected", () => {
+  assert.deepEqual(DEFAULT_EXPORT_SETTINGS.maxExports, { free: 5, pro: 0 });
   const s = normalizeExportSettings(null);
-  assert.equal(exportLimitFor(s, "user", "FREE"), 4);
-  assert.equal(exportLimitFor(s, "user", null), 4);
-  assert.equal(exportLimitMessage(exportLimitFor(s, "user", "FREE")), "You have reached this month's limit of 4 PDF downloads on your plan.");
+  assert.equal(exportLimitFor(s, "user", "FREE"), 5);
+  assert.equal(exportLimitFor(s, "user", null), 5);
+  assert.equal(exportLimitMessage(exportLimitFor(s, "user", "FREE")), "You have reached this month's limit of 5 PDF downloads on your plan.");
   assert.equal(exportLimitFor(s, "user", "PRO"), 0);
   assert.equal(exportLimitFor(s, "pro", null), 0);
   assert.equal(exportLimitFor(s, "admin", null), 0);

@@ -5,7 +5,7 @@ import { DEFAULT_ADMIN_SETTINGS, adminSettingsSchema, normalizeAdminSettings } f
 test("admin settings: defaults when nothing is stored", () => {
   assert.deepEqual(normalizeAdminSettings(null), DEFAULT_ADMIN_SETTINGS);
   assert.equal(DEFAULT_ADMIN_SETTINGS.siteName, "CVotter");
-  assert.equal(DEFAULT_ADMIN_SETTINGS.freeLimits.pdfExportsPerMonth, 4);
+  assert.equal(DEFAULT_ADMIN_SETTINGS.freeLimits.pdfExportsPerMonth, 5);
   assert.equal(DEFAULT_ADMIN_SETTINGS.registrationOpen, true);
   assert.equal(DEFAULT_ADMIN_SETTINGS.maintenance.enabled, false);
 });
