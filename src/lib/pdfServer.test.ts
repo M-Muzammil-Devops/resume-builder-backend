@@ -31,6 +31,14 @@ startxref
 `;
 const hasQpdf = existsSync("/usr/bin/qpdf");
 
+/** BUG-1880 (QA RP-02): a 3-page ReportLab PDF cut at 60%. qpdf 12.2 "repaired" it into a 1.2 KB file with no /Root. */
+const TRUNCATED_B64 =
+  "JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2UpCjEgMCBvYmoKPDwKL0YxIDIgMCBSIC9GMiAzIDAgUiAvRjMgNCAwIFIKPj4KZW5kb2JqCjIgMCBvYmoKPDwKL0Jhc2VGb250IC9IZWx2ZXRpY2EgL0VuY29kaW5nIC9XaW5BbnNpRW5jb2RpbmcgL05hbWUgL0YxIC9TdWJ0eXBlIC9UeXBlMSAvVHlwZSAvRm9udAo+PgplbmRvYmoKMyAwIG9iago8PAovQmFzZUZvbnQgL0hlbHZldGljYS1Cb2xkIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nIC9OYW1lIC9GMiAvU3VidHlwZSAvVHlwZTEgL1R5cGUgL0ZvbnQKPj4KZW5kb2JqCjQgMCBvYmoKPDwKL0Jhc2VGb250IC9UaW1lcy1Sb21hbiAvRW5jb2RpbmcgL1dpbkFuc2lFbmNvZGluZyAvTmFtZSAvRjMgL1N1YnR5cGUgL1R5cGUxIC9UeXBlIC9Gb250Cj4+CmVuZG9iago1IDAgb2JqCjw8Ci9Db250ZW50cyAxMSAwIFIgL01lZGlhQm94IFsgMCAwIDU5NS4yNzU2IDg0MS44ODk4IF0gL1BhcmVudCAxMCAwIFIgL1Jlc291cmNlcyA8PAovRm9udCAxIDAgUiAvUHJvY1NldCBbIC9QREYgL1RleHQgL0ltYWdlQiAvSW1hZ2VDIC9JbWFnZUkgXQo+PiAvUm90YXRlIDAgL1RyYW5zIDw8Cgo+PiAKICAvVHlwZSAvUGFnZQo+PgplbmRvYmoKNiAwIG9iago8PAovQ29udGVudHMgMTIgMCBSIC9NZWRpYUJveCBbIDAgMCA1OTUuMjc1NiA4NDEuODg5OCBdIC9QYXJlbnQgMTAgMCBSIC9SZXNvdXJjZXMgPDwKL0ZvbnQgMSAwIFIgL1Byb2NTZXQgWyAvUERGIC9UZXh0IC9JbWFnZUIgL0ltYWdlQyAvSW1hZ2VJIF0KPj4gL1JvdGF0ZSAwIC9UcmFucyA8PAoKPj4gCiAgL1R5cGUgL1BhZ2UKPj4KZW5kb2JqCjcgMCBvYmoKPDwKL0NvbnRlbnRzIDEzIDAgUiAvTWVkaWFCb3ggWyAwIDAgNTk1LjI3NTYgODQxLjg4OTggXSAvUGFyZW50IDEwIDAgUiAvUmVzb3VyY2VzIDw8Ci9Gb250IDEgMCBSIC9Qcm9jU2V0IFsgL1BERiAvVGV4dCAvSW1hZ2VCIC9JbWFnZUMgL0ltYWdlSSBdCj4+IC9Sb3RhdGUgMCAvVHJhbnMgPDwKCj4+IAogIC9UeXBlIC9QYWdlCj4+CmVuZG9iago4IDAgb2JqCjw8Ci9QYWdlTW9kZSAvVXNlTm9uZSAvUGFnZXMgMTAgMCBSIC9UeXBlIC9DYXRhbG9nCj4+CmVuZG9iago5IDAgb2JqCjw8Ci9BdXRob3IgKFFBIFBhcml0eSkgL0NyZWF0aW9uRGF0ZSAoRDoyMDAwMDEwMTAwMDAwMCswMCcwMCcpIC9DcmVhdG9yIChhbm9ueW1vdXMpIC9LZXl3b3JkcyAoKSAvTW9kRGF0ZSAoRDoyMDAwMDEwMTAwMDAwMCswMCcwMCcpIC9Qcm9kdWNlciAoUmVwb3J0TGFiIFBERiBMaWJyYXJ5IC0gXChvcGVuc291cmNlXCkpIAogIC9TdWJqZWN0ICh1bnNwZWNpZmllZCkgL1RpdGxlIChTYW1wbGUgVGhyZWUpIC9UcmFwcGVkIC9GYWxzZQo+PgplbmRvYmoKMTAgMCBvYmoKPDwKL0NvdW50IDMgL0tpZHMgWyA1IDAgUiA2IDAgUiA3IDAgUiBdIC9UeXBlIC9QYWdlcwo+PgplbmRvYmoKMTEgMCBvYmoKPDwKL0ZpbHRlciBbIC9BU0NJSTg1RGVjb2RlIC9GbGF0ZURlY29kZSBdIC9MZW5ndGggNTMxCj4+CnN0cmVhbQpHYXVJNjpKXiIpJjRjM2YnWWJrbCwnXytOUzhfXS5oLEE3UUtYY11wUFg9LEhaV21FV0g7IkdpTil0QDknV0o0KUJWJF87XiIqPU0vZkopYD5OITAxa3E8KW1STFxCY0xMdSswYyJwV3RuQDZkKkZJaDhZUFFtaFdVOG1KY2JuYGVjbTw2NyRCUHJTQkVJclZOTVdxK1NLMDtcRkxNJE5HZkRec21TXWQ1LU10Sl4+Uz5GJTZeQ1RZbDRnJ1M+RUpMXUhfVkpZNHMrQzpvJWV1TjJEcV5PamgiN1dLYkk1JGdUITMiWj5Ca3Q2bSpnX0tZXVtcVFx0TFMqPTkwYGhFKjdHZUFnTUM2IlA+MlQ+cU5pZSQjSEdDPzNzOydZIzVNa0NGTj1dIVhDL1VWJC1LaVkkKS51VWcwXlswJGRcM1BoUDVZZTtLUk5qWFRMMi5GbFYsO0Q7ImtRaC1WUjkpV2NnMUpCNipOXFxNOiQ+L1ZKMFZzSFVPO1hxRjBPJS9lPUssYFs4XStaMEBAIjgiP1YxZDY3TjA5PSVIQyYhYF8kXiNPO1hxRjBfVW9DOGUjOiIpNWJuO1ZUXmBqTC9GS1pwMig2aCNqRjBLIjpWP2FtTDxMIURmNCFBTFZYUExjIkg6KlMkJGwtNUEvaTZdYScyRE8xUlU1KiRWUTclWSUvU0FwYy5oX1gmIyNXQmYmfj5lbmRzdHJlYW0KZW5kb2JqCjEyIDAgb2JqCjw8Ci9GaWx0ZXIgWyAvQVNDSUk4NURlY29kZSAvRmxhdGVEZWNvZGUgXSAvTGVuZ3RoIDUzMAo+PgpzdHJlYW0KR2F1STY6Sl4iKSY0YzNmJ1lia2wsJ18rTlM4X10uaCxBN1FLWGNdcFBYPSxIWldtRVdIOyJHaU4pdEA5J1dJKF5DN1pxPV4iKj1NL2ZKKWA+TiEwMWtxPCltUkxcQmNMTHUrMGMicFd0bkA2ZCpGSWg4WVBRbWhXVThtSmNibmBlY208Njc=";
+const npages = (file: string) => {
+  const r = spawnSync(pdfServerCfg.qpdf, ["--show-npages", "--", file]);
+  return r.status === 0 ? Number(String(r.stdout).trim()) : -1;
+};
+
 test("pdf server: office magic bytes match the extension", () => {
   const zip = Buffer.from([0x50, 0x4b, 3, 4, 0]);
   const ole = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1]);
@@ -178,6 +186,37 @@ test("BUG-1733: passwords are limited to 127 UTF-8 bytes (AES-256 R6), and a 127
     const out = await protectPdf(dir, input, { password: pw, allowPrint: true, allowCopy: true, allowEdit: true });
     const r = spawnSync("qpdf", ["--password=" + pw, "--check", out]);
     assert.equal(r.status, 0, r.stdout.toString() + r.stderr.toString());
+  } finally {
+    await removeJobDir(dir);
+  }
+});
+
+test("BUG-1880: repair never returns a broken PDF (truncated -> REPAIR_FAILED; valid / repairable -> pages kept)", { skip: !hasQpdf && "qpdf not installed" }, async () => {
+  const dir = await newJobDir();
+  try {
+    const input = path.join(dir, "input.pdf");
+    const out = path.join(dir, "out.pdf");
+    const doc = await PDFDocument.create();
+    for (let i = 1; i <= 3; i++) doc.addPage([200, 200]).drawText("page " + i, { x: 20, y: 100 });
+    const valid = Buffer.from(await doc.save());
+    await fs.writeFile(input, valid);
+    assert.equal(npages(await repairPdf(dir, input)), 3, "valid PDF keeps its 3 pages");
+    await fs.writeFile(input, BROKEN);
+    assert.equal(npages(await repairPdf(dir, input)), 1, "bad xref offsets are still repaired");
+
+    await fs.writeFile(input, Buffer.from(TRUNCATED_B64, "base64"));
+    await assert.rejects(repairPdf(dir, input), (e: unknown) => e instanceof PdfServerError && e.status === 422 && e.code === "REPAIR_FAILED");
+    assert.ok(!existsSync(out), "no broken output left behind");
+
+    // Any cut: a clean REPAIR_FAILED or a PDF that opens with pages, never a broken 200.
+    for (const cut of [0.3, 0.45, 0.6, 0.75, 0.9]) {
+      await fs.writeFile(input, valid.subarray(0, Math.floor(valid.length * cut)));
+      try {
+        assert.ok(npages(await repairPdf(dir, input)) > 0, "cut " + cut + ": output opens");
+      } catch (e) {
+        assert.ok(e instanceof PdfServerError && e.code === "REPAIR_FAILED", "cut " + cut + ": " + String(e));
+      }
+    }
   } finally {
     await removeJobDir(dir);
   }

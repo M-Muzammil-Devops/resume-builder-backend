@@ -249,17 +249,33 @@ export async function checkOutput(file: string): Promise<number> {
 
 const okQpdf = (code: number | null) => code === 0 || code === 3; // 3 = success with warnings
 
+/** BUG-1880: qpdf 12 can exit 0 on a truncated file and still write a broken PDF (no /Root, or a trailer that needs rebuilding again).
+ * Keep the output only if it opens without xref recovery, has pages and passes --check (same rule on qpdf 11 and 12). */
+const STILL_DAMAGED = /file is damaged|reconstruct|unable to find/i;
+async function repairedOk(dir: string, out: string): Promise<boolean> {
+  if (!existsSync(out)) return false;
+  const n = await qpdf(dir, ["--show-npages", "--", out]);
+  if (!okQpdf(n.code) || STILL_DAMAGED.test(n.out) || !(Number(/^\s*(\d+)\s*$/m.exec(n.out)?.[1]) > 0)) return false;
+  const c = await qpdf(dir, ["--check", "--", out]);
+  return okQpdf(c.code) && !STILL_DAMAGED.test(c.out);
+}
+
 export async function repairPdf(dir: string, input: string): Promise<string> {
   const head = await sniff(input);
   if (!PDF_MAGIC_REPAIR(head)) throw new PdfServerError(422, "NOT_PDF", "This file is not a PDF, so it cannot be repaired.");
   const out = path.join(dir, "out.pdf");
+  await fs.rm(out, { force: true });
   let r = await qpdf(dir, ["--warning-exit-0", "--object-streams=generate", "--", input, out]);
   if (!okQpdf(r.code) && /password|encrypt/i.test(r.out)) throw new PdfServerError(422, "ENCRYPTED", "This PDF is password-protected. Unlock it first, then repair it.");
-  if (!okQpdf(r.code)) {
+  if (!okQpdf(r.code) || !(await repairedOk(dir, out))) {
     // Second try: rebuild without object streams (helps with broken streams).
+    await fs.rm(out, { force: true });
     r = await qpdf(dir, ["--warning-exit-0", "--decode-level=generalized", "--object-streams=disable", "--", input, out]);
   }
-  if (!okQpdf(r.code) || !existsSync(out)) throw new PdfServerError(422, "REPAIR_FAILED", "This PDF is damaged beyond repair.");
+  if (!okQpdf(r.code) || !(await repairedOk(dir, out))) {
+    await fs.rm(out, { force: true });
+    throw new PdfServerError(422, "REPAIR_FAILED", "This PDF is damaged beyond repair.");
+  }
   return out;
 }
 
