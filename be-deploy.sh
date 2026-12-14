@@ -245,7 +245,7 @@ do_build() { # services...
   check_build_inputs "${bsv[@]}"
   log "building ${list[*]} from $BACKEND_DIR @ ${BE_GIT_SHA:0:7}"
   run "${C[@]}" --profile tools build "${list[@]}"
-  [[ $LAYOUT == live ]] && log "after a successful deploy pin the new sources in $STACK_DIR/stage-a.vars (BACKEND_DIR, FRONTEND_PRINT_DIR, BE_GIT_SHA, FE_PRINT_GIT_SHA)"
+  if [[ $LAYOUT == live ]]; then log "after a successful deploy pin the new sources in $STACK_DIR/stage-a.vars (BACKEND_DIR, FRONTEND_PRINT_DIR, BE_GIT_SHA, FE_PRINT_GIT_SHA)"; fi
 }
 
 # Rollback point of an image: --to TAG if given, else :prev, else the newest keep-rollback-* tag. Prints the tag (nothing if none).
