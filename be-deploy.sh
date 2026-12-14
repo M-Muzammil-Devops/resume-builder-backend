@@ -16,16 +16,25 @@
 #
 # Usage:
 #   ~/resume-builder-backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] <api|print|renderer|office|all>
-#   ~/resume-builder-backend/be-deploy.sh --rollback <api|print|renderer|office|all>  retag :prev -> :latest and roll (no build)
+#   ~/resume-builder-backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag :prev (or --to TAG, e.g.
+#                keep-rollback-20261214) -> :latest and roll (no build). Without :prev the newest keep-rollback-* tag is used; a service
+#                with no rollback point is skipped with a warning (nothing is rolled for it).
 #   ~/resume-builder-backend/be-deploy.sh --cleanup-only [--dry-run]
-#   --dry-run   with any mode: print every command it WOULD run (git archive, docker tag/build/up, migrate) and change nothing
+#   --dry-run   with any mode: print every command it WOULD run (git archive, docker tag/build/up, migrate) and change nothing;
+#               the pre-flight checks (Dockerfile + helpers) run for real, exit code 1 when one of them fails
 #   --b-only    api: only (re)create api-b (stage A / canary), never touches api A
 # Source: a FRESH git archive of the live checkouts (committed state, never the working tree):
 #           backend  ~/resume-builder-backend   ref BE_REF (default staging) -> ~/cvotter-stack/build/backend-<sha7>
 #           print    ~/resume-builder-frontend  ref FE_REF (default staging) -> ~/cvotter-stack/build/frontend-<sha7>
 #         An existing build/<name>-<sha7> is reused (a sha never changes). Nothing is ever deleted.
 #         BE_GIT_SHA / FE_PRINT_GIT_SHA (/version) are set from those shas.
-# Compose: the rb-slim project from ~/cvotter-stack/stageD.vars ("C": docker-compose.yml + docker-compose.stage-a.yml).
+# Layout (detected, nothing to configure):
+#   setup   a server built by setup-server.sh: compose project "resume-builder", $STACK_DIR/docker-compose.yml, .env + services.env in
+#           $STACK_DIR (default ~/cvotter-stack), repos next to each other (the folder of this script = the backend repo).
+#   live    the staged rb-slim layout: when $STACK_DIR/stageD.vars exists it is sourced (project rb-slim, docker-compose.yml +
+#           docker-compose.stage-a.yml, build dirs pinned in stage-a.vars).
+# The Dockerfile that is built is whatever the compose file names; --dry-run resolves it with docker compose config and runs the
+# SAME pre-flight checks as a real run (a failing check makes --dry-run exit 1).
 # Containers: be-api-a (:4000), be-api-b (:4001), be-renderer, be-office, fe-print.
 # NEVER run deploy/deploy.sh or any old update script (they start the systemd backend on :4000 and recreate db/frontends with old names).
 # Tags per image (resume-builder-{api,migrate,renderer,office,frontend-print}): latest, prev, rollback-1, rollback-2.
@@ -36,10 +45,28 @@ PRINT_MODE=${PRINT_MODE:-http}        # http (preferred) | netns (fallback: dock
 BE_REF=${BE_REF:-staging}
 FE_REF=${FE_REF:-staging}
 HEALTH_WAIT=${HEALTH_WAIT:-120}
-# shellcheck source=/dev/null
-. /home/ubuntu/cvotter-stack/stageD.vars    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR + compose array C
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BACKEND_REPO=${BACKEND_REPO:-$SCRIPT_DIR}            # the repo this script lives in
+BASE_DIR=${BASE_DIR:-$(dirname "$BACKEND_REPO")}
+STACK_DIR=${STACK_DIR:-$BASE_DIR/cvotter-stack}
+if [[ -f "$STACK_DIR/stageD.vars" ]]; then
+  LAYOUT=live
+  # shellcheck source=/dev/null
+  . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR + compose array C
+else
+  LAYOUT=setup                  # exactly what setup-server.sh creates
+  FRONTEND_DIR=${FRONTEND_DIR:-$BASE_DIR/resume-builder-frontend}
+  DATA_DIR=${DATA_DIR:-$BASE_DIR/resume-builder-data}
+  SIGN_DIR=${SIGN_DIR:-/var/lib/rb-sign}
+  GEOIP_DIR=${GEOIP_DIR:-$BACKEND_REPO/data/geoip}
+  ENV_FILE=${ENV_FILE:-$STACK_DIR/.env}
+  SERVICES_ENV=${SERVICES_ENV:-$STACK_DIR/services.env}
+  BACKEND_DIR=${BACKEND_DIR:-$BACKEND_REPO}
+  FRONTEND_PRINT_DIR=${FRONTEND_PRINT_DIR:-$FRONTEND_DIR}
+  C=(docker compose --project-name resume-builder --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_DIR/docker-compose.yml")
+fi
+BE_GIT_SHA=${BE_GIT_SHA:-}; FE_PRINT_GIT_SHA=${FE_PRINT_GIT_SHA:-}
 export STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR BACKEND_DIR FRONTEND_PRINT_DIR BE_GIT_SHA FE_PRINT_GIT_SHA
-BACKEND_REPO=/home/ubuntu/resume-builder-backend
 FRONTEND_REPO=$FRONTEND_DIR
 BUILD_ROOT=$STACK_DIR/build
 case $PRINT_MODE in
@@ -52,8 +79,9 @@ log()  { echo "[$(TZ=Asia/Karachi date '+%F %T PKT')] $*"; }
 die()  { log "ERROR: $*"; exit 1; }
 warn() { log "WARNING: $*"; }
 
-MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""
-for a in "$@"; do
+MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""; ROLLBACK_TAG=""; DRYFAIL=0
+while (( $# )); do
+  a=$1; shift
   case "$a" in
     --no-build) MODE=nobuild ;;
     --rollback) MODE=rollback ;;
@@ -61,10 +89,12 @@ for a in "$@"; do
     --dry-run) DRY=1 ;;
     --skip-migrate) SKIP_MIGRATE=1 ;;
     --b-only) B_ONLY=1 ;;
+    --to) (( $# )) || die "--to needs a tag (e.g. keep-rollback-20261214)"; ROLLBACK_TAG=$1; shift ;;
     api|print|renderer|office|all) TARGET=$a ;;
     *) die "unknown argument $a (see the header of this script)" ;;
   esac
 done
+[[ -z $ROLLBACK_TAG || $MODE == rollback ]] || die "--to only goes with --rollback"
 [[ $MODE == cleanup || -n $TARGET ]] || die "name a service: api | print | renderer | office | all"
 [[ -f "$ENV_FILE" ]] || die "env file $ENV_FILE not found"
 [[ -f "$SERVICES_ENV" ]] || die "$SERVICES_ENV not found (RENDERER_SECRET / OFFICE_SECRET)"
@@ -161,6 +191,42 @@ export_ref() {
   EXPORT_DIR=$dir; EXPORT_SHA=$sha
 }
 
+# --- pre-flight checks: the SAME in a real run and in --dry-run (dry-run only reports: exit code 1 at the end) ---
+fail() { # message
+  if (( DRY )); then warn "DRY-RUN: a real run would stop here: $*"; DRYFAIL=1; else die "$*"; fi
+}
+# tree_has/tree_grep read the exported build dir when it exists, else the git object of the ref (dry-run exports nothing).
+tree_has()  { if [[ -d $BACKEND_DIR ]] && [[ -n $(ls -A "$BACKEND_DIR" 2>/dev/null) ]]; then [[ -f $BACKEND_DIR/$1 ]]; else git -C "$BACKEND_REPO" cat-file -e "$EXPORT_SHA:$1" 2>/dev/null; fi; }
+tree_grep() { if [[ -d $BACKEND_DIR ]] && [[ -n $(ls -A "$BACKEND_DIR" 2>/dev/null) ]]; then grep -qE "$2" "$BACKEND_DIR/$1" 2>/dev/null; else git -C "$BACKEND_REPO" show "$EXPORT_SHA:$1" 2>/dev/null | grep -qE "$2"; fi; }
+# The Dockerfile docker compose will really build for a service (absolute path); prints nothing if it cannot tell.
+compose_dockerfile() { # service
+  "${C[@]}" --profile tools config --format json 2>/dev/null | python3 -c '
+import json, os, sys
+b = (json.load(sys.stdin).get("services", {}).get(sys.argv[1], {}).get("build") or {})
+df = b.get("dockerfile") or "Dockerfile"
+print(df if os.path.isabs(df) else os.path.join(b.get("context", ""), df))' "$1" 2>/dev/null || true
+}
+check_build_inputs() { # backend services to build (api migrate renderer office)
+  local svc df target
+  for svc in "$@"; do
+    df=$(compose_dockerfile "$svc")
+    if [[ -z $df ]]; then warn "cannot resolve the Dockerfile compose uses for $svc (python3/docker compose config unavailable)"; continue; fi
+    log "check: compose builds $svc from $df"
+    target=$svc
+    if [[ $df == "$BACKEND_DIR"/* ]]; then                       # the repo's own Dockerfile (inside the exported tree)
+      local rel=${df#"$BACKEND_DIR"/}
+      tree_has "$rel" && tree_grep "$rel" "^FROM .* AS $target( |$)" || { fail "$rel in $BE_REF @ ${EXPORT_SHA:0:7} has no stage '$target': BE_REF is older than the repo-Dockerfile commit, or compose names another Dockerfile"; continue; }
+      case $svc in
+        renderer) tree_has docker/renderer-entrypoint.sh || fail "docker/renderer-entrypoint.sh missing in $BE_REF @ ${EXPORT_SHA:0:7}" ;;
+        office)   tree_has docker/rb-soffice.sh && tree_has docker/fontconfig-urdu.conf || fail "docker/rb-soffice.sh or docker/fontconfig-urdu.conf missing in $BE_REF @ ${EXPORT_SHA:0:7}" ;;
+      esac
+    else                                                            # an external Dockerfile (live: stack/docker/slim.Dockerfile)
+      [[ -f $df ]] && grep -qE "^FROM .* AS $target( |$)" "$df" || fail "$df does not exist or has no stage '$target'"
+      log "check: note - this is NOT the repo Dockerfile; the repo one is used only after the compose file points at ${BACKEND_DIR}/Dockerfile"
+    fi
+  done
+}
+
 do_build() { # services...
   local list=() s
   for s in "$@"; do
@@ -175,22 +241,34 @@ do_build() { # services...
     export FRONTEND_PRINT_DIR FE_PRINT_GIT_SHA
     log "print view from $FRONTEND_PRINT_DIR @ ${FE_PRINT_GIT_SHA:0:7}"
   fi
-  # the repo must carry its own multi-stage Dockerfile + helpers (docker-compose.yml points at $BACKEND_DIR/Dockerfile)
-  if (( DRY == 0 )); then
-    [[ -f $BACKEND_DIR/Dockerfile && -f $BACKEND_DIR/docker/renderer-entrypoint.sh ]] && grep -q '^FROM .* AS renderer' "$BACKEND_DIR/Dockerfile" \
-      || die "$BACKEND_DIR has no multi-stage Dockerfile + docker/ helpers: BE_REF=$BE_REF is older than the repo-Dockerfile commit"
-  fi
+  local bsv=(); for s in "${list[@]}"; do [[ $s == frontend-print ]] || bsv+=("$s"); done
+  check_build_inputs "${bsv[@]}"
   log "building ${list[*]} from $BACKEND_DIR @ ${BE_GIT_SHA:0:7}"
   run "${C[@]}" --profile tools build "${list[@]}"
-  log "after a successful deploy pin the new sources in $STACK_DIR/stage-a.vars (BACKEND_DIR, FRONTEND_PRINT_DIR, BE_GIT_SHA, FE_PRINT_GIT_SHA)"
+  [[ $LAYOUT == live ]] && log "after a successful deploy pin the new sources in $STACK_DIR/stage-a.vars (BACKEND_DIR, FRONTEND_PRINT_DIR, BE_GIT_SHA, FE_PRINT_GIT_SHA)"
 }
 
+# Rollback point of an image: --to TAG if given, else :prev, else the newest keep-rollback-* tag. Prints the tag (nothing if none).
+rollback_src() { # image
+  local img=$1 t
+  if [[ -n $ROLLBACK_TAG ]]; then docker image inspect "$img:$ROLLBACK_TAG" >/dev/null 2>&1 && echo "$ROLLBACK_TAG"; return 0; fi
+  if docker image inspect "$img:prev" >/dev/null 2>&1; then echo prev; return 0; fi
+  t=$(docker images --format '{{.CreatedAt}}|{{.Tag}}' "$img" 2>/dev/null | grep -E '\|keep-rollback-' | sort -r | head -1 | cut -d'|' -f2 || true)
+  [[ -n $t ]] && echo "$t"
+  return 0
+}
+# Retags the rollback point(s) of one service as :latest. Returns 1 (and changes nothing) when the service's main image has none.
 do_rollback_tags() { # service
-  local img
+  local img src first=1 plan=()
   for img in $(images_for "$1"); do
-    docker image inspect "$img:prev" >/dev/null 2>&1 || die "$img:prev does not exist"
-    run docker tag "$img:prev" "$img:latest"; log "$img: :prev -> :latest"
+    src=$(rollback_src "$img")
+    if [[ -z $src ]]; then
+      (( first )) && { warn "$1: no rollback point for $img (no :prev, no keep-rollback-* tag${ROLLBACK_TAG:+, no :$ROLLBACK_TAG}); $1 is skipped"; return 1; }
+      warn "$img: no rollback point; left as it is"; first=0; continue
+    fi
+    first=0; plan+=("$img:$src")
   done
+  for img in "${plan[@]}"; do run docker tag "$img" "${img%%:*}:latest"; log "${img%%:*}: :${img##*:} -> :latest"; done
 }
 
 roll_api() {
@@ -269,7 +347,10 @@ log "mode=$MODE services=${SVCS[*]} env=$ENV_FILE before: A=$(http_code 4000) B=
 
 case $MODE in
   build)    for s in "${SVCS[@]}"; do tag_prev "$s"; done; do_build "${SVCS[@]}" ;;
-  rollback) for s in "${SVCS[@]}"; do do_rollback_tags "$s"; done ;;
+  rollback) RB=(); for s in "${SVCS[@]}"; do do_rollback_tags "$s" && RB+=("$s"); done
+            SVCS=("${RB[@]}")
+            if (( ${#SVCS[@]} == 0 )); then log "nothing to roll back: none of the requested services has a rollback point"; (( DRY )) && exit 0; exit 1; fi
+            log "rolling back: ${SVCS[*]}" ;;
   nobuild)  : ;;
 esac
 
@@ -285,4 +366,7 @@ done
 log "done: A=$(http_code 4000) B=$(http_code 4001) renderer=$(health_of be-renderer) office=$(health_of be-office) print=$(health_of fe-print)"
 curl -s --max-time 5 http://127.0.0.1:4000/version || true; echo
 [[ $MODE != rollback ]] && { cleanup "$DRY" || warn "cleanup failed (deploy itself succeeded)"; }
-if (( DRY )); then log "DRY-RUN finished: nothing was changed"; else log "deploy finished OK"; fi
+if (( DRY )); then
+  if (( DRYFAIL )); then log "DRY-RUN finished: nothing was changed, but a pre-flight check FAILED (see above): a real run would stop"; exit 1; fi
+  log "DRY-RUN finished: nothing was changed, all pre-flight checks passed"
+else log "deploy finished OK"; fi
