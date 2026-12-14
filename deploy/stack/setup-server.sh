@@ -38,13 +38,15 @@
 # Options:
 #   --base-dir DIR          default: $HOME/cvotter-prod
 #   --project NAME          app compose project (default cvotter); --data-project NAME (default cvotter-data)
-#   --branch NAME           branch for both checkouts (default staging); --backend-repo URL / --frontend-repo URL
+#   --branch NAME           branch for both checkouts (default staging); --backend-branch / --frontend-branch per repo
+#   --backend-repo URL / --frontend-repo URL   (defaults: github.com/M-Muzammil-Devops/...)
 #   --env-from FILE         app .env to copy; --services-env-from FILE   services.env to copy (RENDERER/OFFICE_SECRET)
 #   --geoip-from FILE       dbip-city-lite.mmdb to copy (else downloaded with the backend's scripts/update-geoip.sh)
 #   --data-dir DIR          uploads dir (default <base>/data); --sign-dir DIR (default /var/lib/rb-sign)
 #   --db-network N --render-network N --office-network N     (defaults resume-builder_default, <project>_render/_office)
 #   --db-container N --redis-container N --pgdata-volume N --redisdata-volume N   (defaults: the live names)
 #   --ctr-prefix P          container name prefix (test stacks only); --api-ports A,B (4000,4001); --fe-ports A,B (3000,3001)
+#   --db-host-port N --redis-host-port N   loopback ports published by the data stack (5432, 6379)
 #   --domain NAME --email ADDR   nginx/tls steps; --restore-db FILE (data step, ONLY into an empty db); --sign-keys TAR
 #   --force-env --force-layout   replace an existing different file (old one kept as *.bak-<ts>)
 #   --allow-legacy-paths    allow base paths that are the old live checkouts (~/resume-builder-*, ~/cvotter-stack): refused by default
@@ -60,7 +62,7 @@ FE_REPO=https://github.com/M-Muzammil-Devops/resume-builder-frontend.git
 ENV_SRC=""; SVC_SRC=""; GEOIP_SRC=""; DATA_DIR_ARG=""; SIGN_DIR=/var/lib/rb-sign
 DB_NETWORK=resume-builder_default; RENDER_NETWORK=""; OFFICE_NETWORK=""
 DB_CONTAINER=rb-db-postgres; REDIS_CONTAINER=rb-redis; PGDATA_VOLUME=resume-builder_pgdata; REDISDATA_VOLUME=resume-builder_redisdata
-CTR_PREFIX=""; API_PORTS=4000,4001; FE_PORTS=3000,3001
+CTR_PREFIX=""; API_PORTS=4000,4001; FE_PORTS=3000,3001; DB_HOST_PORT=5432; REDIS_HOST_PORT=6379; BE_BRANCH=""; FE_BRANCH=""
 DOMAIN_ARG=""; EMAIL_ARG=""; RESTORE_DB=""; SIGN_TAR=""; FORCE_ENV=0; FORCE_LAYOUT=0; ALLOW_LEGACY=0
 
 log()  { printf '[setup] %s\n' "$*"; }
@@ -78,6 +80,10 @@ while [[ $# -gt 0 ]]; do
     --project) RB_PROJECT="$2"; shift 2 ;;
     --data-project) RB_DATA_PROJECT="$2"; shift 2 ;;
     --branch) BRANCH="$2"; shift 2 ;;
+    --backend-branch) BE_BRANCH="$2"; shift 2 ;;
+    --frontend-branch) FE_BRANCH="$2"; shift 2 ;;
+    --db-host-port) DB_HOST_PORT="$2"; shift 2 ;;
+    --redis-host-port) REDIS_HOST_PORT="$2"; shift 2 ;;
     --backend-repo) BE_REPO="$2"; shift 2 ;;
     --frontend-repo) FE_REPO="$2"; shift 2 ;;
     --env-from) ENV_SRC="$2"; shift 2 ;;
@@ -126,7 +132,7 @@ RENDER_NETWORK=${RENDER_NETWORK:-${RB_PROJECT}_render}; OFFICE_NETWORK=${OFFICE_
 API_A_PORT=${API_PORTS%%,*}; API_B_PORT=${API_PORTS#*,}; FE_A_PORT=${FE_PORTS%%,*}; FE_B_PORT=${FE_PORTS#*,}
 for v in "$RB_PROJECT" "$RB_DATA_PROJECT"; do [[ $v =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid project name '$v'"; done
 [[ $RB_PROJECT != "$RB_DATA_PROJECT" ]] || die "--project and --data-project must differ"
-for p in "$API_A_PORT" "$API_B_PORT" "$FE_A_PORT" "$FE_B_PORT"; do [[ $p =~ ^[0-9]+$ ]] || die "invalid port '$p'"; done
+for p in "$API_A_PORT" "$API_B_PORT" "$FE_A_PORT" "$FE_B_PORT" "$DB_HOST_PORT" "$REDIS_HOST_PORT"; do [[ $p =~ ^[0-9]+$ ]] || die "invalid port '$p'"; done
 # never collide with the old live checkouts / stack dir (they are the rollback path)
 if (( ! ALLOW_LEGACY )); then
   for d in "$BASE_DIR" "$STACK_DIR" "$BACKEND_DIR" "$FRONTEND_DIR"; do
@@ -190,17 +196,17 @@ fi
 command -v docker >/dev/null && docker info >/dev/null 2>&1 || die "docker is not usable by $USER (run the packages step / re-login)"
 
 # ---------------- checkout ----------------
-checkout() { # url dir
+checkout() { # url dir branch
   if [[ -d "$2/.git" ]]; then
     log "checkout exists: $2 (branch $(git -C "$2" symbolic-ref --short -q HEAD || echo detached) $(git -C "$2" rev-parse --short HEAD)); not touched"
   elif [[ -e "$2" ]]; then die "$2 exists but is not a git checkout"
   else
     run mkdir -p "$(dirname "$2")"
-    run timeout 300 git clone --branch "$BRANCH" "$1" "$2"
+    run timeout 300 git clone --branch "$3" "$1" "$2"
     (( DRY )) || log "cloned $2 at $(git -C "$2" rev-parse --short HEAD)"
   fi
 }
-if has checkout; then checkout "$BE_REPO" "$BACKEND_DIR"; checkout "$FE_REPO" "$FRONTEND_DIR"; fi
+if has checkout; then checkout "$BE_REPO" "$BACKEND_DIR" "${BE_BRANCH:-$BRANCH}"; checkout "$FE_REPO" "$FRONTEND_DIR" "${FE_BRANCH:-$BRANCH}"; fi
 
 # ---------------- env ----------------
 copy_secret_file() { # src dst label
@@ -262,6 +268,8 @@ API_A_PORT=$API_A_PORT
 API_B_PORT=$API_B_PORT
 FE_A_PORT=$FE_A_PORT
 FE_B_PORT=$FE_B_PORT
+DB_HOST_PORT=$DB_HOST_PORT
+REDIS_HOST_PORT=$REDIS_HOST_PORT
 EOF
 }
 if has layout; then
