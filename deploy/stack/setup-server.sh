@@ -53,8 +53,8 @@
 #   --db-host-port N --redis-host-port N   loopback ports published by the data stack (5432, 6379)
 #   --domain NAME --email ADDR   nginx/tls steps; --restore-db FILE (data step, ONLY into an empty db); --sign-keys TAR
 #   --force-env --force-layout   replace an existing different file (old one kept as *.bak-<ts>)
-#   --allow-legacy-paths    allow base paths that are, or lie inside, the old live locations (~, ~/zdt, ~/resume-builder-backend,
-#                           ~/resume-builder-frontend, ~/cvotter-stack): refused by default
+#   --allow-legacy-paths    allow base paths that are, lie inside or contain the old live locations (~, ~/zdt, ~/resume-builder-backend,
+#                           ~/resume-builder-frontend, ~/cvotter-stack, ~/resume-builder-data (the data dir may BE the latter)): refused by default
 #   --dry-run               print every action, change nothing
 # Secrets are never printed. Private repos: deploy key or git credential helper first.
 # =============================================================================
@@ -139,17 +139,27 @@ API_A_PORT=${API_PORTS%%,*}; API_B_PORT=${API_PORTS#*,}; FE_A_PORT=${FE_PORTS%%,
 for v in "$RB_PROJECT" "$RB_DATA_PROJECT"; do [[ $v =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid project name '$v'"; done
 [[ $RB_PROJECT != "$RB_DATA_PROJECT" ]] || die "--project and --data-project must differ"
 for p in "$API_A_PORT" "$API_B_PORT" "$FE_A_PORT" "$FE_B_PORT" "$DB_HOST_PORT" "$REDIS_HOST_PORT" "$SSR_PORT"; do [[ $p =~ ^[0-9]+$ ]] || die "invalid port '$p'"; done
-# never collide with the old live locations (they are the rollback path): the base dir and every path derived from it must not
-# be, or lie inside, ~/zdt, ~/resume-builder-backend, ~/resume-builder-frontend, ~/cvotter-stack (symlinks resolved), nor be $HOME itself
-if (( ! ALLOW_LEGACY )); then
-  for d in "$BASE_DIR" "$STACK_DIR" "$BACKEND_DIR" "$FRONTEND_DIR"; do
-    rd=$(realpath -m "$d")
-    [[ $rd != "$(realpath -m "$HOME")" ]] || die "path $d is the home directory; pick another --base-dir (or --allow-legacy-paths)"
-    for legacy in "$HOME/zdt" "$HOME/resume-builder-backend" "$HOME/resume-builder-frontend" "$HOME/cvotter-stack"; do
-      rl=$(realpath -m "$legacy")
-      [[ $rd == "$rl" || $rd == "$rl"/* ]] && die "path $d is (or is inside) the legacy live location $legacy; pick another --base-dir (or --allow-legacy-paths)"
-    done
+# never collide with the old live locations (they are the rollback path / the live data): the base dir and every path derived from
+# it must not be, lie inside, or CONTAIN ~/zdt, ~/resume-builder-backend, ~/resume-builder-frontend, ~/cvotter-stack or the live
+# uploads dir ~/resume-builder-data (symlinks resolved), nor be $HOME itself. The uploads dir (--data-dir) may BE the live
+# ~/resume-builder-data (that is how the live server keeps its files) but must not be $HOME, inside/containing the code locations.
+LEGACY_CODE=("$HOME/zdt" "$HOME/resume-builder-backend" "$HOME/resume-builder-frontend" "$HOME/cvotter-stack")
+LEGACY_DATA=$HOME/resume-builder-data
+refuse_legacy() { # label path option-hint allow-data(0|1)
+  local label=$1 rd legacy rl
+  rd=$(realpath -m "$2")
+  [[ $rd != "$(realpath -m "$HOME")" ]] || die "$label $2 is the home directory; pick another $3 (or --allow-legacy-paths)"
+  for legacy in "${LEGACY_CODE[@]}" "$LEGACY_DATA"; do
+    rl=$(realpath -m "$legacy")
+    [[ $4 == 1 && $legacy == "$LEGACY_DATA" && ( $rd == "$rl" || $rd == "$rl"/* ) ]] && continue
+    if [[ $rd == "$rl" || $rd == "$rl"/* ]]; then die "$label $2 is (or is inside) the legacy live location $legacy; pick another $3 (or --allow-legacy-paths)"; fi
+    if [[ $rl == "${rd%/}"/* ]]; then die "$label $2 contains the legacy live location $legacy; pick another $3 (or --allow-legacy-paths)"; fi
   done
+}
+if (( ! ALLOW_LEGACY )); then
+  for d in "$BASE_DIR" "$STACK_DIR" "$BACKEND_DIR" "$FRONTEND_DIR" "$GEOIP_DIR"; do refuse_legacy "path" "$d" --base-dir 0; done
+  refuse_legacy "data dir" "$DATA_DIR" --data-dir 1
+  refuse_legacy "sign dir" "$SIGN_DIR" --sign-dir 0
 fi
 # db/redis must never belong to the app project
 for c in "$DB_CONTAINER" "$REDIS_CONTAINER"; do
