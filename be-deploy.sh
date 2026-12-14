@@ -42,17 +42,14 @@
 #         The Dockerfile is always the repo's own ./Dockerfile of the build tree (never a copy kept in ~/cvotter-stack).
 #         An existing build/<name> dir is reused (a sha never changes). Nothing is ever deleted.
 #         BE_GIT_SHA[_RENDERER|_OFFICE] / FE_PRINT_GIT_SHA (/version, version.json) are set from those shas.
-# Layout (detected, nothing to configure):
-#   stack   the repo layout written by deploy/stack/setup-server.sh: <base>/stack/layout.env exists (<base> = the folder above
-#           this repo, or RB_LAYOUT=/path/layout.env). Paths, project (default cvotter), networks, container names and ports
-#           all come from layout.env; compose = deploy/stack/docker-compose.yml of THIS repo; every "up" goes through
-#           stack-lib.sh rb_up (refuses if the app config could touch db/redis; checks db/redis id+StartedAt before/after).
-#   live    the legacy rb-slim layout: when $STACK_DIR/stageD.vars exists (default ~/cvotter-stack) it is sourced (project
-#           rb-slim, deploy/stack/legacy/docker-compose.rb-slim.yml). DORMANT: the live server was adopted on 2026-12-14 and
-#           deploy/stack/legacy/ was removed, so this layout only works if STACK_COMPOSE points at a compose file.
-# Compose file: the repo's deploy/stack/docker-compose.yml (old live layout: deploy/stack/legacy/docker-compose.rb-slim.yml, removed, project
-# rb-slim; STACK_COMPOSE overrides the path). Pre-flight (the SAME in --dry-run): docker compose config must resolve every service to
-# the planned <build dir>/Dockerfile, the stage + helper files must exist in the tree; a failing check makes --dry-run exit 1.
+# Layout: always the repo layout written by deploy/stack/setup-server.sh: <base>/stack/layout.env (<base> = the folder above
+#         this repo, or RB_LAYOUT=/path/layout.env). Paths, project (default cvotter), networks, container names and ports all
+#         come from layout.env; every "up" goes through stack-lib.sh rb_up (refuses if the app config could touch db/redis;
+#         checks db/redis id+StartedAt before/after). No layout.env -> exit 1 with a pointer to setup-server.sh.
+#         (The old rb-slim "live" layout via ~/cvotter-stack/stageD.vars was removed after the 2026-12-14 adoption.)
+# Compose file: the repo's deploy/stack/docker-compose.yml. Pre-flight (the SAME in --dry-run): docker compose config must resolve
+# every service to the planned <build dir>/Dockerfile, the stage + helper files must exist in the tree; a failing check makes
+# --dry-run exit 1.
 # Containers: be-api-a (:$API_A_PORT), be-api-b (:$API_B_PORT), be-renderer, be-office, fe-print.
 # Tags per image (resume-builder-{api,migrate,renderer,office,frontend-print}): latest, prev, rollback-1, rollback-2.
 # =============================================================================
@@ -75,31 +72,22 @@ BACKEND_REPO=${BACKEND_REPO:-$SCRIPT_DIR}            # the repo this script live
 BASE_DIR=${BASE_DIR:-$(dirname "$BACKEND_REPO")}
 RB_LAYOUT=${RB_LAYOUT:-$BASE_DIR/stack/layout.env}
 CTR_PREFIX=""; API_A_PORT=4000; API_B_PORT=4001
-if [[ -f "$RB_LAYOUT" ]]; then
-  LAYOUT=stack
-  # shellcheck source=deploy/stack/stack-lib.sh
-  . "$SCRIPT_DIR/deploy/stack/stack-lib.sh"
-  rb_load_layout "$RB_LAYOUT" || exit 1
-  # shellcheck disable=SC2034  # read by stack-lib.sh (rb_load_layout)
-  RB_COMPOSE_FILE=$SCRIPT_DIR/deploy/stack/docker-compose.yml   # this repo's compose (what is being deployed)
-  rb_load_layout "$RB_LAYOUT" || exit 1
-  [[ "$BACKEND_DIR" -ef "$BACKEND_REPO" ]] || echo "WARNING: layout BACKEND_DIR=$BACKEND_DIR is not this repo ($BACKEND_REPO)" >&2
-  BACKEND_DIR=$BACKEND_REPO
-  C=("${RB_C[@]}")
-else
-  STACK_DIR=${STACK_DIR:-$BASE_DIR/cvotter-stack}
-  if [[ -f "$STACK_DIR/stageD.vars" ]]; then
-    LAYOUT=live
-    # shellcheck source=/dev/null
-    . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
-    STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/legacy/docker-compose.rb-slim.yml}
-    [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found" >&2; exit 1; }
-    # project rb-slim (the legacy compose names it, no db/redis in it; deploy/stack/legacy/ is removed: set STACK_COMPOSE)
-    C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE")
-  else
-    echo "ERROR: no layout: neither $RB_LAYOUT (run deploy/stack/setup-server.sh) nor $STACK_DIR/stageD.vars (legacy)" >&2; exit 1
-  fi
+if [[ ! -f "$RB_LAYOUT" ]]; then
+  echo "ERROR: no layout file $RB_LAYOUT" >&2
+  echo "       be-deploy.sh only runs in the stack layout. Create it with deploy/stack/setup-server.sh (see --help; e.g." >&2
+  echo "       --adopt --base-dir $BASE_DIR, or --fresh on a new server), or set RB_LAYOUT=/path/to/layout.env." >&2
+  exit 1
 fi
+LAYOUT=stack
+# shellcheck source=deploy/stack/stack-lib.sh
+. "$SCRIPT_DIR/deploy/stack/stack-lib.sh"
+rb_load_layout "$RB_LAYOUT" || exit 1
+# shellcheck disable=SC2034  # read by stack-lib.sh (rb_load_layout)
+RB_COMPOSE_FILE=$SCRIPT_DIR/deploy/stack/docker-compose.yml   # this repo's compose (what is being deployed)
+rb_load_layout "$RB_LAYOUT" || exit 1
+[[ "$BACKEND_DIR" -ef "$BACKEND_REPO" ]] || echo "WARNING: layout BACKEND_DIR=$BACKEND_DIR is not this repo ($BACKEND_REPO)" >&2
+BACKEND_DIR=$BACKEND_REPO
+C=("${RB_C[@]}")
 BE_GIT_SHA=${BE_GIT_SHA:-}; FE_PRINT_GIT_SHA=${FE_PRINT_GIT_SHA:-}
 export STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR BACKEND_DIR FRONTEND_PRINT_DIR BE_GIT_SHA FE_PRINT_GIT_SHA
 FRONTEND_REPO=$FRONTEND_DIR
@@ -169,21 +157,17 @@ url_safe_check() {
 }
 [[ $MODE == cleanup ]] || url_safe_check || exit 1
 
-LOCK=/tmp/be-deploy.lock; if [[ $LAYOUT == stack ]]; then mkdir -p "$STACK_DIR/run"; LOCK=$STACK_DIR/run/be-deploy.lock; fi
+mkdir -p "$STACK_DIR/run"; LOCK=$STACK_DIR/run/be-deploy.lock
 if (( DRY == 0 )); then exec 9>"$LOCK"; flock -n 9 || die "another be-deploy.sh is already running"; fi
-if [[ $LAYOUT == stack ]] && (( DRY == 0 )); then
+if (( DRY == 0 )); then
   pending=$(rb_adopt_pending); [[ -z $pending ]] || die "an adoption or restore is unresolved ($pending): run deploy/stack/adopt.sh --layout $RB_LAYOUT --recover first"
 fi
 
 run() { if (( DRY )); then log "DRY-RUN would run: $*"; else "$@"; fi; }
-# cup SERVICE: recreate one service. stack layout: guarded rb_up (never db/redis; db/redis id+StartedAt checked before/after)
+# cup SERVICE: recreate one service: guarded rb_up (never db/redis; db/redis id+StartedAt checked before/after)
 cup() {
-  if [[ $LAYOUT == stack ]]; then
-    if (( DRY )); then rb_up --dry --force-recreate "$1" | while read -r l; do log "$l"; done; return 0; fi
-    rb_up --force-recreate "$1"
-  else
-    run "${C[@]}" up -d --no-deps --no-build --force-recreate "$1"
-  fi
+  if (( DRY )); then rb_up --dry --force-recreate "$1" | while read -r l; do log "$l"; done; return 0; fi
+  rb_up --force-recreate "$1"
 }
 
 id_of() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
@@ -495,7 +479,7 @@ do_rollback_tags() { # service
 roll_api() {
   if [[ $MODE == build && $SKIP_MIGRATE == 0 ]]; then
     log "migrate: prisma migrate deploy (one-off container)"
-    if [[ $LAYOUT == stack ]]; then rb_data_ready 60 || die "db/redis not healthy; nothing was restarted"; rb_guard || die "guard refused"; fi
+    rb_data_ready 60 || die "db/redis not healthy; nothing was restarted"; rb_guard || die "guard refused"
     run "${C[@]}" --profile tools run --rm --no-deps migrate || die "migration failed; nothing was restarted"
   fi
   # B first: it is the backup (stage A: the canary). Needs A (or the old systemd backend) serving.
