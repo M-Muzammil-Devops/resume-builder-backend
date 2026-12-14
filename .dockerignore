@@ -1,29 +1,40 @@
-# Keep the build context small and free of secrets.
+# Build context for ./Dockerfile (docker/ is NOT ignored: it holds the image helper files).
 .git
 .gitignore
 node_modules
+**/node_modules
 dist
+dist.bak*
 coverage
 logs
 uploads
 tmp
+data
+audio-worker
 *.log
 *.md
 *.tsbuildinfo
 .DS_Store
 .vscode
 .idea
-# env files (never baked into the image)
+.cursor
+# never in an image
 .env
 .env.*
 *.bak
 *.pem
 *.key
-# unit / e2e tests are not part of the server image
-src/**/*.test.ts
+*.p12
+# tests (dist/*.test.js is also deleted after tsc)
 src/e2e
-# deployment tooling (only the entrypoint is needed in the image)
+# deployment tooling: only deploy/docker (entrypoint + print-proxy) is needed
 deploy/*
 !deploy/docker
 !deploy/docker/**
 docker-compose*.yml
+docs
+# deploy scripts and local tooling never go into the build context
+be-deploy.sh
+fe-deploy.sh
+setup-server.sh
+*.sh.bak*

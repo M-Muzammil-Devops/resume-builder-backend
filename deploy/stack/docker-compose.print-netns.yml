@@ -1,0 +1,58 @@
+# =============================================================================
+# FALLBACK print-origin design (NOT the default)   [DRAFT 2026-12-13]
+# Use only if the PRINT_ALLOW_HTTP_ORIGIN frontend build (8ea5eca) cannot be used:
+#   docker compose ... -f docker-compose.yml -f docker-compose.print-netns.yml up -d ...
+#   (be-deploy.sh: PRINT_MODE=netns ./be-deploy.sh renderer)
+# Chrome only exempts LOOPBACK from CSP upgrade-insecure-requests, so the print view must be loaded as
+# http://127.0.0.1:3000. frontend-print (the PUBLIC frontend image, no env flag) joins the renderer's network
+# namespace; its SSR calls to the baked NEXT_PUBLIC_API_URL (127.0.0.1:4000) are forwarded by print-proxy
+# (started by renderer-entrypoint.sh) to api-pool:4000. frontend-print must be recreated with the renderer.
+# =============================================================================
+services:
+  api:
+    environment:
+      PRINT_BASE_URL: http://127.0.0.1:3000
+      FRONTEND_VERSION_URL: http://renderer:3000/version.json
+
+  api-b:
+    environment:
+      PRINT_BASE_URL: http://127.0.0.1:3000
+      FRONTEND_VERSION_URL: http://renderer:3000/version.json
+
+  renderer:
+    environment:
+      RENDERER_ALLOWED_PRINT_ORIGINS: http://127.0.0.1:3000
+      PRINT_PROXY_PORT: "4000"
+      PRINT_PROXY_TARGET: ${PRINT_API_TARGET:-api-pool:4000}
+
+  frontend-print:
+    build: !reset null
+    image: resume-builder-frontend:${IMAGE_TAG:-latest}
+    networks: !reset null
+    network_mode: "service:renderer"
+    depends_on:
+      renderer: { condition: service_started }
+    environment:
+      PRINT_ALLOW_HTTP_ORIGIN: ""
+      API_INTERNAL_URL: http://127.0.0.1:4000
+      API_URL: http://127.0.0.1:4000
+
+  renderer-canary:
+    environment:
+      RENDERER_ALLOWED_PRINT_ORIGINS: http://127.0.0.1:3000
+      PRINT_PROXY_PORT: "4000"
+      PRINT_PROXY_TARGET: api-b:4000
+
+  frontend-print-canary:
+    extends:
+      service: frontend-print
+    profiles: [canary]
+    network_mode: "service:renderer-canary"
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    depends_on: !override
+      renderer-canary: { condition: service_started }

@@ -11,7 +11,7 @@ export const exportSettingsSchema = z.object({
   /** "Made with CVotter" footer on PDFs of free (non-admin) accounts. */
   watermarkFree: z.boolean(),
   watermarkText: z.string().trim().min(1).max(80),
-  /** PDF exports per calendar month (UTC); 0 = unlimited. */
+  /** PDF exports per calendar month (UTC); 0 = unlimited. The default Free limit is 5 (BUG-1887, owner final 2026-12-14). */
   maxExports: z.object({
     free: z.number().int().min(0).max(100000),
     pro: z.number().int().min(0).max(100000),
@@ -25,7 +25,7 @@ export const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   marginMm: 0,
   watermarkFree: false,
   watermarkText: "Made with CVotter",
-  maxExports: { free: 0, pro: 0 },
+  maxExports: { free: 5, pro: 0 },
 };
 
 const KEY = "export";
@@ -84,6 +84,11 @@ export function exportLimitFor(settings: ExportSettings, role: string | null | u
   const plan = exportPlanOf(role, billingPlan);
   if (plan === "admin") return 0;
   return settings.maxExports[plan];
+}
+
+/** 429 text when the monthly PDF export cap is reached (Free: 5 by default). */
+export function exportLimitMessage(limit: number): string {
+  return `You have reached this month's limit of ${limit} PDF downloads on your plan.`;
 }
 
 export function startOfUtcMonth(now = new Date()): Date {

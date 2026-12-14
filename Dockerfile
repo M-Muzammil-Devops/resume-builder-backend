@@ -1,89 +1,237 @@
 # syntax=docker/dockerfile:1.7
-# -----------------------------------------------------------------------------
-# Resume Builder API (Fastify + Prisma) - production image
-#
-#   deps      -> all npm deps (needed to compile TypeScript)
-#   build     -> prisma generate + tsc  => dist/
-#   prod-deps -> runtime node_modules (prod deps + prisma CLI for migrate + tsx for seed)
-#   runtime   -> slim Debian, chromium (PDF export), non-root "node" user
-# -----------------------------------------------------------------------------
-ARG NODE_IMAGE=node:22-bookworm-slim
+# =============================================================================
+# CVotter SLIM backend - one Dockerfile, four targets   [cvotter-containerize 2026-12-13; moved into the repo 2026-12-14]
+# BASE: node:22-trixie-slim (Debian 13, owner decision 2026-12-13 19:00 PKT): newest qpdf (12.x, new --encrypt syntax),
+# LibreOffice 26.x, fonts. Node stays 22 like live. Old bookworm images are kept as :bookworm tags for rollback.
+#   api       Fastify API (no Chrome, no LibreOffice; puppeteer-core stays, ~10 MB, unused). qpdf + util-linux. uid 1000.
+#   migrate   one-off: prisma migrate deploy (+ db push / seed via deploy/docker/backend-entrypoint.sh)
+#   renderer  PDF renderer service (Google Chrome pinned to the host major 158, fonts). uid 10001.
+#   office    LibreOffice runner (core/writer/calc + util-linux). uid 10001, read-only rootfs in compose.
+# Build context = the backend repo root (self-contained: helper files live in ./docker, nothing outside the repo is needed).
+#   docker build --target <api|migrate|renderer|office> -t <tag> .      (be-deploy.sh / docker-compose.yml do exactly this)
+# All targets share the deps/build stages, so TypeScript is compiled once per build.
+# =============================================================================
+ARG NODE_IMAGE=node:22-trixie-slim
 
-# ---------- base (openssl so prisma generate picks the right engine: debian-openssl-3.0.x) ----------
+# ---------- base ----------
 FROM ${NODE_IMAGE} AS base
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssl ca-certificates \
+ && apt-get install -y --no-install-recommends openssl ca-certificates tini \
  && rm -rf /var/lib/apt/lists/*
+ENV NODE_ENV=production NPM_CONFIG_UPDATE_NOTIFIER=false PUPPETEER_SKIP_DOWNLOAD=true
 
-# ---------- deps ----------
+# ---------- deps: everything (needed for tsc + prisma generate + migrate) ----------
 FROM base AS deps
 WORKDIR /app
-ENV PUPPETEER_SKIP_DOWNLOAD=true
 COPY package.json package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm NODE_ENV=development npm ci --no-audit --no-fund
 
-# ---------- build ----------
+# ---------- build: prisma client + tsc + version.json ----------
 FROM deps AS build
+ARG GIT_SHA=
 COPY tsconfig.json ./
 COPY prisma ./prisma
 COPY src ./src
-RUN npx prisma generate && npx tsc -p tsconfig.json
+COPY scripts ./scripts
+RUN npx prisma generate \
+ && npx tsc -p tsconfig.json \
+ && GIT_SHA="${GIT_SHA}" node scripts/write-version.mjs \
+ && find dist -name '*.test.js' -delete && rm -rf dist/e2e
 
-# ---------- prod-deps ----------
-# prisma (migrate deploy) and tsx (prisma/seed.ts) are devDependencies but are needed at runtime,
-# so we keep the full install and drop only the compile-time-only packages.
-FROM base AS prod-deps
+# ---------- prod-modules: runtime deps only (no prisma CLI/effect, tsx, typescript, @types, esbuild) ----------
+FROM base AS prod-modules
 WORKDIR /app
-ENV PUPPETEER_SKIP_DOWNLOAD=true
 COPY package.json package-lock.json ./
-COPY prisma ./prisma
-RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund \
- && npx prisma generate \
- && rm -rf node_modules/typescript node_modules/@types
+# --ignore-scripts: no prisma postinstall (puppeteer-core downloads nothing); the generated client is copied in.
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
+ && rm -rf node_modules/@img/sharp-wasm32 node_modules/@img/sharp-libvips-linuxmusl* node_modules/@img/sharp-linuxmusl*
+COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
+# Slim (2026-12-14): drop what no runtime entrypoint (api, renderer, office) ever loads.
+#  - the prisma CLI and its tree + typescript: optional peers of @prisma/client that npm installs anyway (~120 MB);
+#    only the migrate target needs the CLI, it gets it back from the deps stage.
+#  - @prisma/client wasm engines/compilers for other databases (the client uses the native library engine).
+#  - source maps, TypeScript declarations, markdown docs (node runs without --enable-source-maps).
+RUN cd node_modules \
+ && rm -rf prisma typescript effect fast-check pure-rand jiti c12 chokidar readdirp citty confbox consola deepmerge-ts defu \
+      destr empathic exsolve giget node-fetch-native nypm ohash pathe perfect-debounce pkg-types rc9 tinyexec @standard-schema \
+      @prisma/config @prisma/debug @prisma/engines @prisma/engines-version @prisma/fetch-engine @prisma/get-platform \
+      .bin/prisma .bin/tsc .bin/tsserver \
+ && for db in cockroachdb mysql sqlserver sqlite; do rm -f @prisma/client/runtime/query_engine_bg.$db.* @prisma/client/runtime/query_compiler_bg.$db.*; done \
+ && find . -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -iname '*.md' \) -delete \
+ && test -f @prisma/client/runtime/library.js && test -f .prisma/client/libquery_engine-debian-openssl-3.0.x.so.node
 
-# ---------- runtime ----------
-FROM ${NODE_IMAGE} AS runtime
-# chromium + fonts: PDF export (puppeteer); openssl: prisma engines; tini: PID 1 / signal handling.
-# PDF tools (Batch C): qpdf = Repair / Protect / Unlock; LibreOffice headless (core + writer + calc, no
-# recommends, ~350 MB) = Word / Excel to PDF; liberation2 / carlito / caladea = metric-compatible
-# replacements for Arial/Times, Calibri and Cambria so Office layouts keep their line breaks.
+# Office runner imports only fastify + dotenv (services/office -> services/common, lib/pdfServer, lib/serviceClient).
+FROM prod-modules AS modules-office
+RUN rm -rf node_modules/puppeteer-core node_modules/@puppeteer node_modules/chromium-bidi \
+      node_modules/sharp node_modules/@img node_modules/docx node_modules/@signpdf node_modules/node-forge \
+      node_modules/@google node_modules/nodemailer node_modules/@prisma node_modules/.prisma node_modules/maxmind \
+      node_modules/ioredis node_modules/pdf-lib
+
+# =============================================================================
+# target: api
+# =============================================================================
+FROM base AS api
 RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      chromium fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
-      qpdf libreoffice-core libreoffice-writer libreoffice-calc \
-      fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
-      openssl ca-certificates tini \
+ && apt-get install -y --no-install-recommends qpdf util-linux \
  && rm -rf /var/lib/apt/lists/*
-
-ENV NODE_ENV=production \
-    API_PORT=4000 \
-    PDF_OFFICE_WRAPPER= \
-    PDF_WORK_DIR=/app/tmp/pdf \
-    UPLOAD_DIR=/app/uploads \
-    PUPPETEER_SKIP_DOWNLOAD=true \
-    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
-    CHROME_PATH=/usr/bin/chromium \
-    NPM_CONFIG_UPDATE_NOTIFIER=false
-
 WORKDIR /app
-COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/dist ./dist
-COPY --chown=node:node package.json ./
-COPY --chown=node:node prisma ./prisma
-# src/ is only needed by prisma/seed.ts (run with tsx); the server itself runs from dist/.
-COPY --chown=node:node src ./src
-COPY deploy/docker/backend-entrypoint.sh /usr/local/bin/backend-entrypoint.sh
-COPY deploy/docker/print-proxy.cjs /usr/local/lib/print-proxy.cjs
-RUN sed -i 's/\r$//' /usr/local/bin/backend-entrypoint.sh \
- && chmod 0755 /usr/local/bin/backend-entrypoint.sh \
- && mkdir -p /app/uploads /app/tmp \
- && chown -R node:node /app/uploads /app/tmp
-
+ENV API_PORT=4000 \
+    NODE_OPTIONS=--max-old-space-size=256 \
+    UPLOAD_DIR=/app/uploads \
+    PDF_WORK_DIR=/app/tmp/pdf \
+    PDF_SIGN_DIR=/var/lib/rb-sign \
+    PDF_QPDF_BIN=/usr/bin/qpdf \
+    PDF_PRLIMIT_BIN=/usr/bin/prlimit \
+    PDF_OFFICE_WRAPPER= \
+    SHUTDOWN_TIMEOUT_MS=25000 \
+    PRISMA_SYNC_SCHEMA=false \
+    GEOIP_DB_PATH=/app/data/geoip/dbip-city-lite.mmdb \
+    FRONTEND_PUBLIC_DIR=/srv/frontend-public \
+    FONTS_DIR=/srv/frontend-public/fonts
+COPY --from=prod-modules --chown=1000:1000 /app/node_modules ./node_modules
+COPY --from=build --chown=1000:1000 /app/dist ./dist
+COPY --chown=1000:1000 package.json ./
+RUN mkdir -p /app/uploads /app/tmp/pdf /app/data/geoip /var/lib/rb-sign /srv/frontend-public \
+ && chown -R node:node /app/uploads /app/tmp /app/data /var/lib/rb-sign && chmod 0700 /var/lib/rb-sign
 USER node
 EXPOSE 4000
-HEALTHCHECK --interval=15s --timeout=5s --start-period=90s --retries=5 \
+HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=5 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.API_PORT||4000)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-
-# -g: forward signals to the whole process group (server + PDF print forwarder).
-ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/backend-entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/index.js"]
+
+# =============================================================================
+# target: migrate (one-off). Slim 2026-12-14: built ON TOP OF the api image, so it shares every api layer and only
+# adds the prisma CLI (+ schema engine), tsx for the first-run seed, the prisma folder and the TS sources the seed imports.
+# Same entrypoint/command/user as before: prisma migrate deploy (+ db push / seed via deploy/docker/backend-entrypoint.sh).
+# =============================================================================
+FROM deps AS migrate-modules
+RUN mkdir -p /out && cd node_modules \
+ && cp -a --parents prisma @prisma/config @prisma/debug @prisma/engines @prisma/engines-version @prisma/fetch-engine \
+      @prisma/get-platform @standard-schema effect fast-check pure-rand jiti c12 chokidar readdirp citty confbox consola \
+      deepmerge-ts defu destr empathic exsolve giget node-fetch-native nypm ohash pathe perfect-debounce pkg-types rc9 tinyexec \
+      tsx esbuild @esbuild/linux-x64 .bin/prisma .bin/tsx /out/ \
+ || { echo "migrate-modules: a package moved (check npm ls prisma tsx)"; exit 1; }
+
+FROM api AS migrate
+USER root
+COPY --from=migrate-modules --chown=1000:1000 /out/ ./node_modules/
+COPY --chown=1000:1000 tsconfig.json ./
+COPY --chown=1000:1000 prisma ./prisma
+COPY --chown=1000:1000 src ./src
+COPY deploy/docker/backend-entrypoint.sh /usr/local/bin/backend-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/backend-entrypoint.sh && chmod 0755 /usr/local/bin/backend-entrypoint.sh \
+ && ./node_modules/.bin/prisma --version >/dev/null && ./node_modules/.bin/tsx --version >/dev/null
+# the api defaults that do not belong to a one-off migration
+ENV NODE_OPTIONS= PRISMA_SYNC_SCHEMA=
+HEALTHCHECK NONE
+USER node
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/backend-entrypoint.sh"]
+# RUN_MIGRATIONS=true (default), PRISMA_SYNC_SCHEMA / RUN_SEED from the environment; then "true" exits.
+CMD ["true"]
+
+# =============================================================================
+# target: renderer (Google Chrome deb on trixie-slim, pinned to the host major)
+# =============================================================================
+# Chrome pin: CHROME_VERSION = the host's google-chrome-stable (158.0.8127.36-1, read 2026-12-13), so PDFs
+# match today's output. Google keeps only recent builds in its apt pool: when that exact deb is gone the
+# build takes the current stable and FAILS unless its major == CHROME_MAJOR. To move on: bump
+# CHROME_VERSION/CHROME_MAJOR (build-arg), rebuild, run a parity run, then deploy. Never auto-updates.
+# puppeteer-core ^25 finds the binary via PUPPETEER_EXECUTABLE_PATH / CHROME_PATH (set below).
+FROM base AS renderer
+ARG CHROME_VERSION=158.0.8127.36-1
+ARG CHROME_MAJOR=158
+# Fonts = the host's 32 fontconfig families (Ubuntu 24.04 packages, read-only capture 2026-12-13):
+# liberation(2), dejavu, noto-color-emoji, noto-mono, carlito, caladea, lato, urw-base35 (C059, P052, Z003,
+# D050000L, Nimbus*, URW*, Standard Symbols PS), droid-fallback (CJK), opensymbol.
+# PLUS fonts-noto-core (Architect decision 2026-12-13): Noto Naskh Arabic for Urdu/Arabic text (the host
+# has none; Arabic fell back to DejaVu Sans), and it also ships "Noto Sans Mono" (the host family that
+# fonts-noto-mono lacks). Side effect: system fallback for other scripts may pick Noto now.
+# fonts-nanum (BUG-1882, owner-approved 2026-12-13): Hangul. Without it Chrome has no Korean glyph font (Droid Sans Fallback lacks syllables
+# such as 한), so Korean text rendered blank and its text layer lost characters.
+# The resume template fonts themselves are NOT system fonts: they come from FONTS_DIR (frontend public/fonts).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl \
+      fonts-liberation fonts-liberation2 fonts-dejavu-core fonts-noto-color-emoji fonts-noto-mono fonts-noto-core \
+      fonts-crosextra-carlito fonts-crosextra-caladea fonts-lato fonts-urw-base35 fonts-droid-fallback fonts-opensymbol fonts-nanum \
+      fontconfig \
+ && ( curl -fsSL -o /tmp/chrome.deb \
+        "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_VERSION}_amd64.deb" \
+      || curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb ) \
+ && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+ && rm -f /tmp/chrome.deb \
+ && test -x /usr/bin/google-chrome-stable \
+ && got="$(google-chrome-stable --version | grep -oE '[0-9]+' | head -1)" \
+ && { [ "$got" = "${CHROME_MAJOR}" ] || { echo "Chrome major $got != pinned ${CHROME_MAJOR} (set CHROME_MAJOR to accept)"; exit 1; }; } \
+ && apt-get purge -y curl && apt-get autoremove -y \
+ && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/google-chrome.list \
+ && fc-cache -f && fc-list : family | cut -d, -f1 | sort -u > /usr/share/rb-font-families.txt \
+ && grep -qx 'Noto Naskh Arabic' /usr/share/rb-font-families.txt \
+ && groupadd -g 10001 rb && useradd -u 10001 -g rb -d /tmp -s /usr/sbin/nologin rb
+WORKDIR /app
+ENV RENDERER_HOST=0.0.0.0 \
+    RENDERER_PORT=4100 \
+    PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable \
+    CHROME_PATH=/usr/bin/google-chrome-stable \
+    FONTS_DIR=/srv/fonts \
+    HOME=/tmp \
+    SHUTDOWN_TIMEOUT_MS=25000 \
+    NODE_OPTIONS=--max-old-space-size=192
+COPY --from=prod-modules /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+# print-proxy + entrypoint: only used by the documented netns fallback (docker-compose.print-netns.yml).
+# With PRINT_PROXY_TARGET unset (the default/preferred mode) the entrypoint just execs the renderer.
+COPY deploy/docker/print-proxy.cjs /usr/local/lib/print-proxy.cjs
+COPY docker/renderer-entrypoint.sh /usr/local/bin/renderer-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/renderer-entrypoint.sh && chmod 0755 /usr/local/bin/renderer-entrypoint.sh \
+ && mkdir -p /srv/fonts
+USER 10001:10001
+EXPOSE 4100
+HEALTHCHECK --interval=20s --timeout=5s --start-period=30s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.RENDERER_PORT||4100)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/renderer-entrypoint.sh"]
+CMD ["node", "dist/services/renderer/index.js"]
+
+# =============================================================================
+# target: office (LibreOffice runner; compose adds read_only + tmpfs + pids limit + internal network)
+# Slim 2026-12-14: -nogui packages (Writer for doc/docx/odt/rtf/txt, Calc for xls/xlsx/ods/csv), --no-install-recommends.
+# fonts-noto-core (owner-approved 2026-12-13): Noto Naskh Arabic so Urdu/Arabic in Word/Excel -> PDF is not tofu.
+# =============================================================================
+FROM base AS office
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libreoffice-core-nogui libreoffice-writer-nogui libreoffice-calc-nogui util-linux \
+      fonts-liberation fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core \
+      fonts-noto-core fontconfig \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 10001 rb && useradd -u 10001 -g rb -d /tmp -s /usr/sbin/nologin rb
+COPY docker/fontconfig-urdu.conf /etc/fonts/conf.d/99-rb-urdu.conf
+RUN fc-cache -f && fc-list : family | cut -d, -f1 | sort -u > /usr/share/rb-font-families.txt \
+ && grep -qx 'Noto Naskh Arabic' /usr/share/rb-font-families.txt \
+ && [ "$(fc-match -f '%{family[0]}' ':lang=ur')" = "Noto Naskh Arabic" ]
+# Wrapper (OFFICE_SOFFICE_BIN, no backend code change); docker/rb-soffice.sh:
+#  1) Paper default: LibreOffice 25+/26 takes the page size from the locale; for the runner's fixed LANG=C.UTF-8 it now gives A4
+#     (live, LO 24.2, gives Letter). The wrapper sets LANG=en_US.UTF-8 (Letter, en-US number formats like live). No locale package needed.
+#  2) BUG-1881: for Calc inputs (xlsx/xls/ods/csv) the PDF is exported untagged. LO 26.8 tagged Calc PDFs are 11x bigger, clip the
+#     overflowing column text and lose the last page's text. Writer outputs stay tagged like live.
+COPY docker/rb-soffice.sh /usr/local/bin/rb-soffice
+RUN sed -i 's/\r$//' /usr/local/bin/rb-soffice && chmod 0755 /usr/local/bin/rb-soffice
+WORKDIR /app
+ENV OFFICE_HOST=0.0.0.0 \
+    OFFICE_PORT=4200 \
+    OFFICE_SOFFICE_BIN=/usr/local/bin/rb-soffice \
+    OFFICE_PRLIMIT_BIN=/usr/bin/prlimit \
+    OFFICE_WORK_DIR=/work \
+    SHUTDOWN_TIMEOUT_MS=25000 \
+    HOME=/tmp \
+    NODE_OPTIONS=--max-old-space-size=128
+COPY --from=modules-office /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+USER 10001:10001
+EXPOSE 4200
+HEALTHCHECK --interval=20s --timeout=5s --start-period=20s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.OFFICE_PORT||4200)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
+CMD ["node", "dist/services/office/index.js"]
