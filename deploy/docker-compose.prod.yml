@@ -1,5 +1,6 @@
 # -----------------------------------------------------------------------------
-# Resume Builder - STAGING stack (used by deploy.sh)
+# Resume Builder - LEGACY single-host STAGING stack (its deploy/deploy.sh and update.sh were removed 2026-12-14; nothing in the
+# stack tooling uses this file, see deploy/DEPLOY.md and deploy/stack/README.md)
 #   HOST nginx (80/443, /etc/nginx/sites-available/resume-builder)
 #     -> frontend (Next.js, this file)       127.0.0.1:${FRONTEND_PORT:-3000}
 #     -> backend  (Fastify, HOST systemd service resume-builder-backend, NOT in this file)
@@ -7,7 +8,7 @@
 #   postgres + redis (named volumes) are published on 127.0.0.1 only, for the host backend.
 # The frontend uses the host network so it can reach the host backend on 127.0.0.1 (and nothing
 # is exposed beyond loopback: it binds HOSTNAME=127.0.0.1).
-# All values come from <backend>/.env (created by deploy.sh). Paths are relative to this file.
+# All values come from <backend>/.env (created by the removed deploy.sh). Paths are relative to this file.
 # (The backend Dockerfile stays in the repo for a future all-Docker production setup.)
 # -----------------------------------------------------------------------------
 name: resume-builder

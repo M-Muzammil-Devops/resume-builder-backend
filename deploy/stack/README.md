@@ -36,7 +36,7 @@ deploy/stack/
 - setup-server.sh - explicit opt-in steps with --dry-run (see --help). Default preset --adopt: checkout,env,layout,dirs,geoip,check. Refuses a base dir (and the stack/backend/frontend/geoip dirs derived from it) that is, lies inside or contains ~ (home), ~/zdt, ~/resume-builder-backend, ~/resume-builder-frontend, ~/cvotter-stack or the live uploads dir ~/resume-builder-data (symlinks resolved). --data-dir may BE ~/resume-builder-data (the live server keeps its uploads there) but never ~, nor inside or containing the code locations; --sign-dir follows the base-dir rule.
 - adopt.sh - moves running containers into the new project one at a time (see below).
 - nginx/ - site template, bootstrap site, snippets, conf.d/rb-ssr-api.conf.template (the SSR API listener), services.env.example, .env.example, docker-compose.print-netns.yml (fallback print design).
-- The old single-host deploy/deploy.sh was removed (it ran down --remove-orphans on the project that owns the database).
+- The old single-host deploy/deploy.sh and its wrapper deploy/update.sh (it exec'd the removed script) were removed (it ran down --remove-orphans on the project that owns the database).
 
 ## DB/redis can never be touched by an app deploy
 1. They are not in the app compose file at all (and not reachable by depends_on).

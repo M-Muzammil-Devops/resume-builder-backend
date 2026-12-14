@@ -6,7 +6,7 @@
 #                                          lags behind schema.prisma; deploy/docker-compose.prod.yml turns
 #                                          it on. Set false once the migrations are complete.
 #   RUN_SEED=false            (default) -> prisma/seed.ts. NOTE: the seed resets the sample job list and
-#                                          the demo user, so deploy.sh runs it only on the first deploy.
+#                                          the demo user, so the (removed) deploy/deploy.sh ran it only on the first deploy.
 set -eu
 
 # PDF export: loopback forwarder 127.0.0.1:$PRINT_PROXY_PORT -> $PRINT_PROXY_TARGET (see print-proxy.cjs).
