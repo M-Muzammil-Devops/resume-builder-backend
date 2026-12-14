@@ -133,46 +133,41 @@ CMD ["true"]
 # =============================================================================
 # target: renderer (Google Chrome deb on trixie-slim, pinned to the host major)
 # =============================================================================
-# Chrome pin: CHROME_VERSION = the host's google-chrome-stable (158.0.8127.36-1, read 2026-12-13), so PDFs
-# match today's output. Google keeps only recent builds in its apt pool: when that exact deb is gone the
-# build takes the current stable and FAILS unless its major == CHROME_MAJOR. To move on: bump
-# CHROME_VERSION/CHROME_MAJOR (build-arg), rebuild, run a parity run, then deploy. Never auto-updates.
-# puppeteer-core ^25 finds the binary via PUPPETEER_EXECUTABLE_PATH / CHROME_PATH (set below).
+# Chrome: chrome-headless-shell from Chrome for Testing (slim 2026-12-14), the same Chromium build as the host's
+# google-chrome-stable 158.0.8127.36 (the old image installed that full Chrome deb + GTK/Mesa/LLVM it never used).
+# puppeteer-core launches it with the same flags (headless, --no-sandbox ...). CfT keeps every version, so the pin is exact;
+# the build FAILS if the binary's major != CHROME_MAJOR. To move on: bump CHROME_VERSION/CHROME_MAJOR, rebuild, parity run.
+# /usr/bin/google-chrome-stable stays as a symlink so anything that names the old path keeps working.
 FROM base AS renderer
-ARG CHROME_VERSION=158.0.8127.36-1
+ARG CHROME_VERSION=158.0.8127.36
 ARG CHROME_MAJOR=158
-# Fonts = the host's 32 fontconfig families (Ubuntu 24.04 packages, read-only capture 2026-12-13):
-# liberation(2), dejavu, noto-color-emoji, noto-mono, carlito, caladea, lato, urw-base35 (C059, P052, Z003,
-# D050000L, Nimbus*, URW*, Standard Symbols PS), droid-fallback (CJK), opensymbol.
-# PLUS fonts-noto-core (Architect decision 2026-12-13): Noto Naskh Arabic for Urdu/Arabic text (the host
-# has none; Arabic fell back to DejaVu Sans), and it also ships "Noto Sans Mono" (the host family that
-# fonts-noto-mono lacks). Side effect: system fallback for other scripts may pick Noto now.
-# fonts-nanum (BUG-1882, owner-approved 2026-12-13): Hangul. Without it Chrome has no Korean glyph font (Droid Sans Fallback lacks syllables
-# such as 한), so Korean text rendered blank and its text layer lost characters.
-# The resume template fonts themselves are NOT system fonts: they come from FONTS_DIR (frontend public/fonts).
+# Fonts = exactly the live renderer's set (host's 32 fontconfig families + fonts-noto-core + fonts-nanum, see git history):
+# liberation(2), dejavu, noto-color-emoji, noto-mono, noto-core, carlito, caladea, lato, urw-base35, droid-fallback, opensymbol, nanum.
+# Shared libraries = what chrome-headless-shell links (ldd), nothing else.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl \
+ && apt-get install -y --no-install-recommends curl unzip \
       fonts-liberation fonts-liberation2 fonts-dejavu-core fonts-noto-color-emoji fonts-noto-mono fonts-noto-core \
       fonts-crosextra-carlito fonts-crosextra-caladea fonts-lato fonts-urw-base35 fonts-droid-fallback fonts-opensymbol fonts-nanum \
       fontconfig \
- && ( curl -fsSL -o /tmp/chrome.deb \
-        "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_VERSION}_amd64.deb" \
-      || curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb ) \
- && apt-get install -y --no-install-recommends /tmp/chrome.deb \
- && rm -f /tmp/chrome.deb \
- && test -x /usr/bin/google-chrome-stable \
- && got="$(google-chrome-stable --version | grep -oE '[0-9]+' | head -1)" \
- && { [ "$got" = "${CHROME_MAJOR}" ] || { echo "Chrome major $got != pinned ${CHROME_MAJOR} (set CHROME_MAJOR to accept)"; exit 1; }; } \
- && apt-get purge -y curl && apt-get autoremove -y \
- && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/google-chrome.list \
+      libglib2.0-0t64 libnspr4 libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libdbus-1-3 libexpat1 \
+      libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libxkbcommon0 libgbm1 libasound2t64 \
+ && curl -fsSL -o /tmp/chs.zip \
+      "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-headless-shell-linux64.zip" \
+ && unzip -q /tmp/chs.zip -d /opt && mv /opt/chrome-headless-shell-linux64 /opt/chrome-headless-shell && rm -f /tmp/chs.zip \
+ && ln -s /opt/chrome-headless-shell/chrome-headless-shell /usr/bin/google-chrome-stable \
+ && ! ldd /opt/chrome-headless-shell/chrome-headless-shell | grep -q 'not found' \
+ && got="$(/opt/chrome-headless-shell/chrome-headless-shell --version | grep -oE '[0-9]+' | head -1)" \
+ && { [ "$got" = "${CHROME_MAJOR}" ] || { echo "Chrome major $got != pinned ${CHROME_MAJOR}"; exit 1; }; } \
+ && apt-get purge -y curl unzip && apt-get autoremove -y \
+ && rm -rf /var/lib/apt/lists/* \
  && fc-cache -f && fc-list : family | cut -d, -f1 | sort -u > /usr/share/rb-font-families.txt \
  && grep -qx 'Noto Naskh Arabic' /usr/share/rb-font-families.txt \
  && groupadd -g 10001 rb && useradd -u 10001 -g rb -d /tmp -s /usr/sbin/nologin rb
 WORKDIR /app
 ENV RENDERER_HOST=0.0.0.0 \
     RENDERER_PORT=4100 \
-    PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable \
-    CHROME_PATH=/usr/bin/google-chrome-stable \
+    PUPPETEER_EXECUTABLE_PATH=/opt/chrome-headless-shell/chrome-headless-shell \
+    CHROME_PATH=/opt/chrome-headless-shell/chrome-headless-shell \
     FONTS_DIR=/srv/fonts \
     HOME=/tmp \
     SHUTDOWN_TIMEOUT_MS=25000 \
