@@ -222,7 +222,7 @@ fail() { # message
 # When an app ref has no repo Dockerfile yet (older than the repo-Dockerfile commit), Dockerfile + .dockerignore + docker/ are laid over
 # its archive from TOOLING_REF (default: HEAD of the repo this script lives in; --tooling-ref REF) and the build dir is named
 # build/backend-<app7>-t<tool7>. A ref that carries its own repo Dockerfile is built exactly as it is (build/backend-<app7>).
-declare -A PLAN_REF=() PLAN_SHA=() PLAN_TOOL=() PLAN_DIR=() PLAN_WHY=() EXPORTED=()
+declare -A PLAN_SHA=() PLAN_TOOL=() PLAN_DIR=() EXPORTED=()
 TOOL_SHA=""
 is_repo_tree() { # sha -> has the multi-stage Dockerfile + helpers
   git -C "$BACKEND_REPO" show "$1:Dockerfile" 2>/dev/null | grep -qE '^FROM .* AS renderer( |$)' \
@@ -257,7 +257,7 @@ plan_backend() { # services (api migrate renderer office): fills PLAN_*, exports
       tool=$TOOL_SHA
     fi
     dir=$BUILD_ROOT/backend-${sha:0:7}${tool:+-t${tool:0:7}}
-    PLAN_REF[$svc]=$ref; PLAN_SHA[$svc]=$sha; PLAN_TOOL[$svc]=$tool; PLAN_DIR[$svc]=$dir; PLAN_WHY[$svc]=$why
+    PLAN_SHA[$svc]=$sha; PLAN_TOOL[$svc]=$tool; PLAN_DIR[$svc]=$dir
     log "plan $svc: app ${sha:0:7} ($why)$([[ -n $tool ]] && echo ", Dockerfile/docker from ${tool:0:7}") -> $dir"
   done
   # compose variables: api+migrate share BACKEND_DIR / BE_GIT_SHA; renderer and office have their own
@@ -435,7 +435,7 @@ if [[ $MODE == cleanup ]]; then cleanup "$DRY"; exit 0; fi
 if [[ $TARGET == all ]]; then
   if [[ $PRINT_MODE == http ]]; then SVCS=(print renderer office api); else SVCS=(renderer office api); fi
 else SVCS=("$TARGET"); fi
-log "mode=$MODE services=${SVCS[*]} env=$ENV_FILE before: A=$(http_code 4000) B=$(http_code 4001)"
+log "layout=$LAYOUT mode=$MODE services=${SVCS[*]} env=$ENV_FILE before: A=$(http_code 4000) B=$(http_code 4001)"
 
 case $MODE in
   build)    preflight_build "${SVCS[@]}"
