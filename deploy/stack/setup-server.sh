@@ -166,6 +166,16 @@ clone "$FE_REPO" "$FRONTEND_DIR"
 # never overwritten (a re-run on a live server keeps its compose/nginx files; differences are only reported).
 [[ -n "$STACK_SRC" ]] || STACK_SRC="$BACKEND_DIR/deploy/stack"
 [[ -f "$STACK_SRC/docker-compose.yml" ]] || die "stack files not found in $STACK_SRC (backend branch without deploy/stack? set STACK_SRC=/path/to/stack)"
+# install_managed SRC DST MODE [sudo]: idempotent install. Identical -> skipped; different -> the old file is first saved as
+# DST.bak-YYYYmmdd-HHMMSS (nginx only loads *.conf, so a .conf.bak-* in conf.d/ is never loaded), then replaced.
+install_managed() {
+  local src=$1 dst=$2 mode=$3 sd=${4:-} bak
+  if $sd test -f "$dst"; then
+    if $sd cmp -s "$src" "$dst"; then log "unchanged: $dst"; return 0; fi
+    bak="$dst.bak-$(date +%Y%m%d-%H%M%S)"; $sd cp -p "$dst" "$bak"; log "backup: $bak"
+  fi
+  $sd install -m "$mode" "$src" "$dst"; log "installed: $dst"
+}
 install_stack_file() { # path relative to the stack folder
   local s="$STACK_SRC/$1" d="$STACK_DIR/$1"
   [[ -f "$s" ]] || { warn "stack file $1 is missing in $STACK_SRC"; return 0; }
@@ -188,7 +198,7 @@ fi
 for f in "$BACKEND_DIR/be-deploy.sh" "$FRONTEND_DIR/fe-deploy.sh"; do
   if [[ -f "$f" ]]; then chmod +x "$f"; else warn "$f not found on branch $BRANCH (deploy script is committed in the repo)"; fi
 done
-if [[ ! "${BASH_SOURCE[0]}" -ef "$BASE_DIR/setup-server.sh" ]]; then cp "${BASH_SOURCE[0]}" "$BASE_DIR/setup-server.sh"; log "installed $BASE_DIR/setup-server.sh"; fi
+if [[ ! "${BASH_SOURCE[0]}" -ef "$BASE_DIR/setup-server.sh" ]]; then install_managed "${BASH_SOURCE[0]}" "$BASE_DIR/setup-server.sh" 0755; fi
 chmod +x "$BASE_DIR/setup-server.sh"
 
 # ---------------- 5. .env (user provided, never printed) ----------------
@@ -312,10 +322,10 @@ dc up -d --no-build --wait --wait-timeout 180 frontend frontend-b
 
 # ---------------- 10. nginx ----------------
 SITE=/etc/nginx/sites-available/resume-builder
-sudo install -m 0644 "$STACK_DIR/nginx/snippets/rb-hide-headers.conf" /etc/nginx/snippets/rb-hide-headers.conf
-sudo install -m 0644 "$STACK_DIR/nginx/conf.d/cloudflare-realip.conf" /etc/nginx/conf.d/cloudflare-realip.conf
+install_managed "$STACK_DIR/nginx/snippets/rb-hide-headers.conf" /etc/nginx/snippets/rb-hide-headers.conf 0644 sudo
+install_managed "$STACK_DIR/nginx/conf.d/cloudflare-realip.conf" /etc/nginx/conf.d/cloudflare-realip.conf 0644 sudo
 if [[ -f /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so ]]; then
-  sudo install -m 0644 "$STACK_DIR/nginx/conf.d/rb-brotli.conf" /etc/nginx/conf.d/rb-brotli.conf
+  install_managed "$STACK_DIR/nginx/conf.d/rb-brotli.conf" /etc/nginx/conf.d/rb-brotli.conf 0644 sudo
 fi
 sudo install -d -m 0755 /var/www/certbot
 [[ -L /etc/nginx/sites-enabled/default ]] && sudo rm -f /etc/nginx/sites-enabled/default   # only the symlink
@@ -369,8 +379,8 @@ ok=1
 chk() { local c; c=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "${@:2}" || true); if [[ $c == 200 ]]; then log "OK   $1"; else warn "FAIL $1 (HTTP $c)"; ok=0; fi; }
 chk "api A  :4000/health"       http://127.0.0.1:4000/health
 chk "api B  :4001/health"       http://127.0.0.1:4001/health
-for c in renderer office frontend-print; do
-  st=$(docker_ inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$P-$c-1" 2>/dev/null || echo missing)
+for c in be-api-a be-api-b be-renderer be-office fe-a fe-b fe-print; do   # container_name values in docker-compose.yml
+  st=$(docker_ inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$c" 2>/dev/null || echo missing)
   if [[ $st == healthy ]]; then log "OK   $c ($st)"; else warn "FAIL $c ($st)"; ok=0; fi
 done
 chk "frontend A :3000"          http://127.0.0.1:3000/robots.txt
@@ -385,4 +395,4 @@ if ss -ltnH | awk '{print $4}' | grep -E ':(3000|3001|4000|4001|4090|5432|6379)$
 fi
 dc ps
 [[ $ok -eq 1 ]] && log "ALL CHECKS PASSED - https://$DOMAIN" || warn "some checks failed (see above)"
-log "deploy updates: frontend $FRONTEND_DIR/fe-deploy.sh (written for the live resume-builder project; point it at $STACK_DIR/docker-compose.yml here), backend $BACKEND_DIR/be-deploy.sh"
+log "deploy updates: frontend $FRONTEND_DIR/fe-deploy.sh (both scripts detect this layout: project $P, $STACK_DIR/docker-compose.yml; add --dry-run to preview), backend $BACKEND_DIR/be-deploy.sh"

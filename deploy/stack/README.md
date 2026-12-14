@@ -16,8 +16,27 @@ Fresh server:
     git clone -b staging https://github.com/M-Muzammil-Devops/resume-builder-backend.git ~/resume-builder-backend
     ~/resume-builder-backend/deploy/stack/setup-server.sh --env-file ~/cvotter.env --domain cvotter.com --email you@example.com
 
-The script clones the frontend, copies these files to `~/cvotter-stack` (existing files are never overwritten), builds the
-images from the Dockerfiles inside the repos and installs itself as `~/setup-server.sh`. Updates afterwards:
-`~/resume-builder-backend/be-deploy.sh` and `~/resume-builder-frontend/fe-deploy.sh`.
+The script clones the frontend, copies these files to `~/cvotter-stack` (existing stack files are never overwritten), builds the
+images from the Dockerfiles inside the repos and installs itself as `~/setup-server.sh`.
+
+Re-running it is safe: `~/setup-server.sh` and the nginx snippets/conf.d files are skipped when identical; when they differ the
+old file is first saved as `<file>.bak-YYYYmmdd-HHMMSS` (nginx loads only `*.conf`, so the backups are never loaded).
+
+What the script creates (and the only things the deploy scripts need): project `resume-builder`, `~/cvotter-stack/{docker-compose.yml,.env,services.env}`,
+`~/resume-builder-backend`, `~/resume-builder-frontend`, `~/resume-builder-data`, `/var/lib/rb-sign`. Containers: `be-api-a`, `be-api-b`,
+`be-renderer`, `be-office`, `fe-a`, `fe-b`, `fe-print` (plus postgres/redis of the project).
+
+Updates afterwards (nothing else to configure; no `stageD.vars` needed):
+
+    ~/resume-builder-backend/be-deploy.sh --dry-run all            # preview: same checks as a real run, changes nothing
+    ~/resume-builder-backend/be-deploy.sh all                      # build + roll api / print / renderer / office
+    ~/resume-builder-backend/be-deploy.sh --rollback all           # :prev (or newest keep-rollback-*) -> :latest; services without one are skipped
+    ~/resume-builder-frontend/fe-deploy.sh --dry-run               # preview of the whole frontend flow
+    ~/resume-builder-frontend/fe-deploy.sh                         # build + roll fe-a, then fe-b
+
+Both scripts auto-detect the layout: when `~/cvotter-stack/stageD.vars` exists (the staged `rb-slim` layout of the original production
+server) they use it, otherwise the layout above. Image tags `keep-*` are never removed by the cleanup.
+
+Disk: Docker build cache grows with every deploy; occasionally run `docker buildx prune --keep-storage 5GB` (it does not touch images).
 
 Never committed here: `.env`, `services.env`, certificates, keys, cloudflared config.
