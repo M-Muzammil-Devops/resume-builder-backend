@@ -34,6 +34,12 @@ Updates afterwards (nothing else to configure; no `stageD.vars` needed):
     ~/resume-builder-frontend/fe-deploy.sh --dry-run               # preview of the whole frontend flow
     ~/resume-builder-frontend/fe-deploy.sh                         # build + roll fe-a, then fe-b
 
+Which app version each backend service is built from: `api` and `migrate` at `BE_REF` (default `staging`); `renderer` and `office` stay at the
+sha their running container reports in `/app/dist/version.json` (a plain run never moves them). `--renderer-ref REF`, `--office-ref REF` or
+`--follow-ref` (both follow `BE_REF`) change that. The Dockerfile is always the repo's own; an app ref older than the repo-Dockerfile commit
+gets `Dockerfile`, `.dockerignore` and `docker/` laid over its git archive from `--tooling-ref` (default: the checkout the script runs from).
+The compose file reads `BACKEND_DIR` (api, migrate), `BACKEND_DIR_RENDERER` and `BACKEND_DIR_OFFICE` (each falls back to `BACKEND_DIR`).
+
 Both scripts auto-detect the layout: when `~/cvotter-stack/stageD.vars` exists (the staged `rb-slim` layout of the original production
 server) they use it, otherwise the layout above. Image tags `keep-*` are never removed by the cleanup.
 

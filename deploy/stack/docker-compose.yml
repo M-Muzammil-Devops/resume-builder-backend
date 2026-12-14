@@ -246,11 +246,11 @@ services:
   renderer:
     container_name: be-renderer
     build:
-      context: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}
-      dockerfile: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}/Dockerfile
+      context: ${BACKEND_DIR_RENDERER:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}
+      dockerfile: ${BACKEND_DIR_RENDERER:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}/Dockerfile
       target: renderer
       args:
-        GIT_SHA: ${BE_GIT_SHA:-}
+        GIT_SHA: ${BE_GIT_SHA_RENDERER:-${BE_GIT_SHA:-}}
     image: resume-builder-renderer:${RENDERER_TAG:-latest}
     restart: unless-stopped
     init: false
@@ -333,11 +333,11 @@ services:
   office:
     container_name: be-office
     build:
-      context: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}
-      dockerfile: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}/Dockerfile
+      context: ${BACKEND_DIR_OFFICE:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}
+      dockerfile: ${BACKEND_DIR_OFFICE:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}/Dockerfile
       target: office
       args:
-        GIT_SHA: ${BE_GIT_SHA:-}
+        GIT_SHA: ${BE_GIT_SHA_OFFICE:-${BE_GIT_SHA:-}}
     image: resume-builder-office:${OFFICE_TAG:-latest}
     restart: unless-stopped
     init: false

@@ -15,7 +15,8 @@
 #   all       print, renderer, office, then api.
 #
 # Usage:
-#   ~/resume-builder-backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] <api|print|renderer|office|all>
+#   ~/resume-builder-backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] [--renderer-ref REF] [--office-ref REF]
+#                                         [--follow-ref] [--tooling-ref REF] <api|print|renderer|office|all>
 #   ~/resume-builder-backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag :prev (or --to TAG, e.g.
 #                keep-rollback-20261214) -> :latest and roll (no build). Without :prev the newest keep-rollback-* tag is used; a service
 #                with no rollback point is skipped with a warning (nothing is rolled for it).
@@ -24,17 +25,21 @@
 #               the pre-flight checks (Dockerfile + helpers) run for real, exit code 1 when one of them fails
 #   --b-only    api: only (re)create api-b (stage A / canary), never touches api A
 # Source: a FRESH git archive of the live checkouts (committed state, never the working tree):
-#           backend  ~/resume-builder-backend   ref BE_REF (default staging) -> ~/cvotter-stack/build/backend-<sha7>
+#           backend  ~/resume-builder-backend  -> ~/cvotter-stack/build/backend-<sha7>[-t<tool7>], PER SERVICE (see "which app
+#                    version" below): api+migrate at BE_REF (default staging); renderer and office stay at the sha their running
+#                    container reports in /app/dist/version.json unless --renderer-ref/--office-ref/--follow-ref says otherwise
 #           print    ~/resume-builder-frontend  ref FE_REF (default staging) -> ~/cvotter-stack/build/frontend-<sha7>
-#         An existing build/<name>-<sha7> is reused (a sha never changes). Nothing is ever deleted.
-#         BE_GIT_SHA / FE_PRINT_GIT_SHA (/version) are set from those shas.
+#         The Dockerfile is always the repo's own ./Dockerfile of the build tree (never a copy kept in ~/cvotter-stack).
+#         An existing build/<name> dir is reused (a sha never changes). Nothing is ever deleted.
+#         BE_GIT_SHA[_RENDERER|_OFFICE] / FE_PRINT_GIT_SHA (/version, version.json) are set from those shas.
 # Layout (detected, nothing to configure):
 #   setup   a server built by setup-server.sh: compose project "resume-builder", $STACK_DIR/docker-compose.yml, .env + services.env in
 #           $STACK_DIR (default ~/cvotter-stack), repos next to each other (the folder of this script = the backend repo).
 #   live    the staged rb-slim layout: when $STACK_DIR/stageD.vars exists it is sourced (project rb-slim, docker-compose.yml +
 #           docker-compose.stage-a.yml, build dirs pinned in stage-a.vars).
-# The Dockerfile that is built is whatever the compose file names; --dry-run resolves it with docker compose config and runs the
-# SAME pre-flight checks as a real run (a failing check makes --dry-run exit 1).
+# Compose file: the repo's deploy/stack/docker-compose.yml (live layout: with $STACK_DIR/docker-compose.stage-a.yml on top, project
+# rb-slim; STACK_COMPOSE overrides the path). Pre-flight (the SAME in --dry-run): docker compose config must resolve every service to
+# the planned <build dir>/Dockerfile, the stage + helper files must exist in the tree; a failing check makes --dry-run exit 1.
 # Containers: be-api-a (:4000), be-api-b (:4001), be-renderer, be-office, fe-print.
 # NEVER run deploy/deploy.sh or any old update script (they start the systemd backend on :4000 and recreate db/frontends with old names).
 # Tags per image (resume-builder-{api,migrate,renderer,office,frontend-print}): latest, prev, rollback-1, rollback-2.
@@ -44,6 +49,9 @@ set -euo pipefail
 PRINT_MODE=${PRINT_MODE:-http}        # http (preferred) | netns (fallback: docker-compose.print-netns.yml)
 BE_REF=${BE_REF:-staging}
 FE_REF=${FE_REF:-staging}
+RENDERER_REF=${RENDERER_REF:-live}    # live (keep the running sha) | follow (= BE_REF) | any ref/sha
+OFFICE_REF=${OFFICE_REF:-live}
+TOOLING_REF=${TOOLING_REF:-}          # Dockerfile/.dockerignore/docker/ source for app refs older than the repo Dockerfile
 HEALTH_WAIT=${HEALTH_WAIT:-120}
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BACKEND_REPO=${BACKEND_REPO:-$SCRIPT_DIR}            # the repo this script lives in
@@ -52,7 +60,11 @@ STACK_DIR=${STACK_DIR:-$BASE_DIR/cvotter-stack}
 if [[ -f "$STACK_DIR/stageD.vars" ]]; then
   LAYOUT=live
   # shellcheck source=/dev/null
-  . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR + compose array C
+  . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
+  STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/docker-compose.yml}
+  [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found (backend branch without deploy/stack?)" >&2; exit 1; }
+  # same project and overlay as stage-a.vars, but the repo compose (builds the repo Dockerfile) instead of $STACK_DIR/docker-compose.yml
+  C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE" -f "$STACK_DIR/docker-compose.stage-a.yml")
 else
   LAYOUT=setup                  # exactly what setup-server.sh creates
   FRONTEND_DIR=${FRONTEND_DIR:-$BASE_DIR/resume-builder-frontend}
@@ -89,6 +101,10 @@ while (( $# )); do
     --dry-run) DRY=1 ;;
     --skip-migrate) SKIP_MIGRATE=1 ;;
     --b-only) B_ONLY=1 ;;
+    --renderer-ref) (( $# )) || die "--renderer-ref needs a ref"; RENDERER_REF=$1; shift ;;
+    --office-ref) (( $# )) || die "--office-ref needs a ref"; OFFICE_REF=$1; shift ;;
+    --tooling-ref) (( $# )) || die "--tooling-ref needs a ref"; TOOLING_REF=$1; shift ;;
+    --follow-ref) RENDERER_REF=follow; OFFICE_REF=follow ;;
     --to) (( $# )) || die "--to needs a tag (e.g. keep-rollback-20261214)"; ROLLBACK_TAG=$1; shift ;;
     api|print|renderer|office|all) TARGET=$a ;;
     *) die "unknown argument $a (see the header of this script)" ;;
@@ -195,57 +211,133 @@ export_ref() {
 fail() { # message
   if (( DRY )); then warn "DRY-RUN: a real run would stop here: $*"; DRYFAIL=1; else die "$*"; fi
 }
-# tree_has/tree_grep read the exported build dir when it exists, else the git object of the ref (dry-run exports nothing).
-tree_has()  { if [[ -d $BACKEND_DIR ]] && [[ -n $(ls -A "$BACKEND_DIR" 2>/dev/null) ]]; then [[ -f $BACKEND_DIR/$1 ]]; else git -C "$BACKEND_REPO" cat-file -e "$EXPORT_SHA:$1" 2>/dev/null; fi; }
-tree_grep() { if [[ -d $BACKEND_DIR ]] && [[ -n $(ls -A "$BACKEND_DIR" 2>/dev/null) ]]; then grep -qE "$2" "$BACKEND_DIR/$1" 2>/dev/null; else git -C "$BACKEND_REPO" show "$EXPORT_SHA:$1" 2>/dev/null | grep -qE "$2"; fi; }
-# The Dockerfile docker compose will really build for a service (absolute path); prints nothing if it cannot tell.
-compose_dockerfile() { # service
+
+# --- which app version and which Dockerfile each service is built from -----------------------------------------------
+# The Dockerfile is ALWAYS the repo's own (./Dockerfile of the build tree: stages api, migrate, renderer, office; helpers in ./docker).
+# Build tree of a service = git archive of its app ref. Refs per service:
+#   api, migrate  BE_REF (default staging)
+#   renderer      RENDERER_REF: live (default) = the sha in the running be-renderer's /app/dist/version.json, so a plain run never
+#                 moves it; follow = BE_REF; or any ref/sha (--renderer-ref REF)
+#   office        OFFICE_REF: same (--office-ref REF); --follow-ref = both renderer and office follow BE_REF
+# When an app ref has no repo Dockerfile yet (older than the repo-Dockerfile commit), Dockerfile + .dockerignore + docker/ are laid over
+# its archive from TOOLING_REF (default: HEAD of the repo this script lives in; --tooling-ref REF) and the build dir is named
+# build/backend-<app7>-t<tool7>. A ref that carries its own repo Dockerfile is built exactly as it is (build/backend-<app7>).
+declare -A PLAN_REF=() PLAN_SHA=() PLAN_TOOL=() PLAN_DIR=() PLAN_WHY=() EXPORTED=()
+TOOL_SHA=""
+is_repo_tree() { # sha -> has the multi-stage Dockerfile + helpers
+  git -C "$BACKEND_REPO" show "$1:Dockerfile" 2>/dev/null | grep -qE '^FROM .* AS renderer( |$)' \
+    && git -C "$BACKEND_REPO" cat-file -e "$1:docker/renderer-entrypoint.sh" 2>/dev/null
+}
+live_sha() { # service (renderer|office) -> full sha from the running container's version.json
+  docker exec "$(ctr_of "$1")" cat /app/dist/version.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true
+}
+plan_backend() { # services (api migrate renderer office): fills PLAN_*, exports the per-service build dirs and shas
+  local svc ref why sha tool dir v
+  if [[ -z $TOOL_SHA ]]; then
+    v=${TOOLING_REF:-$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)}
+    TOOL_SHA=$(git -C "$BACKEND_REPO" rev-parse --verify --quiet "$v^{commit}" 2>/dev/null) || TOOL_SHA=""
+  fi
+  for svc in "$@"; do
+    case $svc in
+      renderer|office)
+        v=$RENDERER_REF; [[ $svc == office ]] && v=$OFFICE_REF
+        case $v in
+          follow) ref=$BE_REF; why="follows BE_REF" ;;
+          live)   ref=$(live_sha "$svc")
+                  if [[ -n $ref ]]; then why="live: kept at the version.json sha of $(ctr_of "$svc")"
+                  else ref=$BE_REF; why="no running $(ctr_of "$svc") to read: BE_REF"; warn "$svc: cannot read the live version.json, using BE_REF $BE_REF"; fi ;;
+          *)      ref=$v; why="explicit ref" ;;
+        esac ;;
+      *) ref=$BE_REF; why="BE_REF" ;;
+    esac
+    sha=$(git -C "$BACKEND_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "$BACKEND_REPO: ref '$ref' ($svc) not found"
+    tool=""
+    if ! is_repo_tree "$sha"; then
+      [[ -n $TOOL_SHA ]] && is_repo_tree "$TOOL_SHA" || die "$svc: $ref has no repo Dockerfile and TOOLING_REF has none either: pass --tooling-ref <branch with the Dockerfile>"
+      tool=$TOOL_SHA
+    fi
+    dir=$BUILD_ROOT/backend-${sha:0:7}${tool:+-t${tool:0:7}}
+    PLAN_REF[$svc]=$ref; PLAN_SHA[$svc]=$sha; PLAN_TOOL[$svc]=$tool; PLAN_DIR[$svc]=$dir; PLAN_WHY[$svc]=$why
+    log "plan $svc: app ${sha:0:7} ($why)$([[ -n $tool ]] && echo ", Dockerfile/docker from ${tool:0:7}") -> $dir"
+  done
+  # compose variables: api+migrate share BACKEND_DIR / BE_GIT_SHA; renderer and office have their own
+  if [[ -n ${PLAN_DIR[api]:-} ]]; then BACKEND_DIR=${PLAN_DIR[api]}; BE_GIT_SHA=${PLAN_SHA[api]}; fi
+  if [[ -n ${PLAN_DIR[renderer]:-} ]]; then BACKEND_DIR_RENDERER=${PLAN_DIR[renderer]}; BE_GIT_SHA_RENDERER=${PLAN_SHA[renderer]}; export BACKEND_DIR_RENDERER BE_GIT_SHA_RENDERER; fi
+  if [[ -n ${PLAN_DIR[office]:-} ]]; then BACKEND_DIR_OFFICE=${PLAN_DIR[office]}; BE_GIT_SHA_OFFICE=${PLAN_SHA[office]}; export BACKEND_DIR_OFFICE BE_GIT_SHA_OFFICE; fi
+  export BACKEND_DIR BE_GIT_SHA
+}
+export_backend() { # svc: git archive of the app sha (+ the tooling overlay) into PLAN_DIR[svc]; reused if present
+  local svc=$1 sha=${PLAN_SHA[$1]} tool=${PLAN_TOOL[$1]} dir=${PLAN_DIR[$1]}
+  [[ -z ${EXPORTED[$dir]:-} ]] || return 0
+  EXPORTED[$dir]=1
+  if [[ -f $dir/Dockerfile ]]; then log "backend: reusing $dir"; return 0; fi
+  log "backend: git archive ${sha:0:7}$([[ -n $tool ]] && echo " + Dockerfile/.dockerignore/docker from ${tool:0:7}") -> $dir"
+  if (( DRY )); then
+    log "DRY-RUN would run: git -C $BACKEND_REPO archive ${sha:0:7} | tar -x -C $dir"
+    [[ -z $tool ]] || log "DRY-RUN would run: git -C $BACKEND_REPO archive ${tool:0:7} Dockerfile .dockerignore docker | tar -x -C $dir"
+    return 0
+  fi
+  [[ ! -e "$dir.tmp" ]] || die "leftover $dir.tmp from a failed export: inspect it and remove it by hand"
+  mkdir -p "$dir.tmp" && git -C "$BACKEND_REPO" archive "$sha" | tar -x -C "$dir.tmp" \
+    && { [[ -z $tool ]] || git -C "$BACKEND_REPO" archive "$tool" Dockerfile .dockerignore docker | tar -x -C "$dir.tmp"; } \
+    && mv "$dir.tmp" "$dir" || die "export of $svc failed (left $dir.tmp for inspection)"
+}
+
+# What docker compose will really build for a service: "context<TAB>dockerfile" (absolute paths); nothing if config fails.
+compose_build_of() { # service
   "${C[@]}" --profile tools config --format json 2>/dev/null | python3 -c '
 import json, os, sys
 b = (json.load(sys.stdin).get("services", {}).get(sys.argv[1], {}).get("build") or {})
+ctx = b.get("context", "")
 df = b.get("dockerfile") or "Dockerfile"
-print(df if os.path.isabs(df) else os.path.join(b.get("context", ""), df))' "$1" 2>/dev/null || true
+print(ctx + "\t" + (df if os.path.isabs(df) else os.path.join(ctx, df)))' "$1" 2>/dev/null || true
 }
-check_build_inputs() { # backend services to build (api migrate renderer office)
-  local svc df target
+check_build_inputs() { # services (api migrate renderer office); needs plan_backend first
+  local svc ctx df want src
   for svc in "$@"; do
-    df=$(compose_dockerfile "$svc")
-    if [[ -z $df ]]; then warn "cannot resolve the Dockerfile compose uses for $svc (python3/docker compose config unavailable)"; continue; fi
-    log "check: compose builds $svc from $df"
-    target=$svc
-    if [[ $df == "$BACKEND_DIR"/* ]]; then                       # the repo's own Dockerfile (inside the exported tree)
-      local rel=${df#"$BACKEND_DIR"/}
-      tree_has "$rel" && tree_grep "$rel" "^FROM .* AS $target( |$)" || { fail "$rel in $BE_REF @ ${EXPORT_SHA:0:7} has no stage '$target': BE_REF is older than the repo-Dockerfile commit, or compose names another Dockerfile"; continue; }
-      case $svc in
-        renderer) tree_has docker/renderer-entrypoint.sh || fail "docker/renderer-entrypoint.sh missing in $BE_REF @ ${EXPORT_SHA:0:7}" ;;
-        office)   tree_has docker/rb-soffice.sh && tree_has docker/fontconfig-urdu.conf || fail "docker/rb-soffice.sh or docker/fontconfig-urdu.conf missing in $BE_REF @ ${EXPORT_SHA:0:7}" ;;
-      esac
-    else                                                            # an external Dockerfile (live: stack/docker/slim.Dockerfile)
-      [[ -f $df ]] && grep -qE "^FROM .* AS $target( |$)" "$df" || fail "$df does not exist or has no stage '$target'"
-      log "check: note - this is NOT the repo Dockerfile; the repo one is used only after the compose file points at ${BACKEND_DIR}/Dockerfile"
+    want=${PLAN_DIR[$svc]}; src=${PLAN_TOOL[$svc]:-${PLAN_SHA[$svc]}}
+    IFS=$'\t' read -r ctx df <<<"$(compose_build_of "$svc")" || true
+    if [[ -z $df ]]; then fail "cannot resolve what compose builds for $svc (docker compose config failed)"; continue; fi
+    log "check: compose builds $svc from $df (context $ctx)"
+    if [[ $df != "$want/Dockerfile" || $ctx != "$want" ]]; then
+      fail "compose builds $svc from $df, expected $want/Dockerfile: this compose file is not the repo-Dockerfile one with per-service build dirs (use deploy/stack/docker-compose.yml)"; continue
     fi
+    git -C "$BACKEND_REPO" show "$src:Dockerfile" 2>/dev/null | grep -qE "^FROM .* AS $svc( |$)" || { fail "Dockerfile @ ${src:0:7} has no stage '$svc'"; continue; }
+    case $svc in
+      renderer) git -C "$BACKEND_REPO" cat-file -e "$src:docker/renderer-entrypoint.sh" 2>/dev/null || fail "docker/renderer-entrypoint.sh missing @ ${src:0:7}" ;;
+      office)   { git -C "$BACKEND_REPO" cat-file -e "$src:docker/rb-soffice.sh" && git -C "$BACKEND_REPO" cat-file -e "$src:docker/fontconfig-urdu.conf"; } 2>/dev/null \
+                  || fail "docker/rb-soffice.sh or docker/fontconfig-urdu.conf missing @ ${src:0:7}" ;;
+    esac
   done
 }
 
-do_build() { # services...
-  local list=() s
+build_list() { # service names -> compose services to build (BUILD_LIST) and the backend ones among them (BACKEND_LIST)
+  local s
+  BUILD_LIST=(); BACKEND_LIST=()
   for s in "$@"; do
-    case "$s" in api) list+=(api migrate) ;; print) list+=(frontend-print) ;; *) list+=("$s") ;; esac
+    case "$s" in api) BUILD_LIST+=(api migrate) ;; print) BUILD_LIST+=(frontend-print) ;; *) BUILD_LIST+=("$s") ;; esac
   done
+  for s in "${BUILD_LIST[@]}"; do [[ $s == frontend-print ]] || BACKEND_LIST+=("$s"); done
+}
+# Plan + pre-flight, before anything is tagged or exported (same code in --dry-run and a real run).
+preflight_build() { # service names
+  build_list "$@"
+  if (( ${#BACKEND_LIST[@]} )); then plan_backend "${BACKEND_LIST[@]}"; check_build_inputs "${BACKEND_LIST[@]}"; fi
+}
+
+do_build() { # service names (preflight_build ran already)
+  local list=() s bsv=()
+  build_list "$@"; list=("${BUILD_LIST[@]}"); bsv=("${BACKEND_LIST[@]}")
   (( DRY )) || mkdir -p "$BUILD_ROOT"
-  export_ref "$BACKEND_REPO" "$BE_REF" backend; BACKEND_DIR=$EXPORT_DIR; BE_GIT_SHA=$EXPORT_SHA
-  export BACKEND_DIR BE_GIT_SHA
   if [[ " ${list[*]} " == *" frontend-print "* ]]; then
     [[ $PRINT_MODE == http ]] || die "print is built only in PRINT_MODE=http (netns uses the public frontend image)"
     export_ref "$FRONTEND_REPO" "$FE_REF" frontend; FRONTEND_PRINT_DIR=$EXPORT_DIR; FE_PRINT_GIT_SHA=$EXPORT_SHA
     export FRONTEND_PRINT_DIR FE_PRINT_GIT_SHA
     log "print view from $FRONTEND_PRINT_DIR @ ${FE_PRINT_GIT_SHA:0:7}"
   fi
-  local bsv=(); for s in "${list[@]}"; do [[ $s == frontend-print ]] || bsv+=("$s"); done
-  check_build_inputs "${bsv[@]}"
-  log "building ${list[*]} from $BACKEND_DIR @ ${BE_GIT_SHA:0:7}"
+  for s in "${bsv[@]}"; do export_backend "$s"; done
+  log "building ${list[*]}"
   run "${C[@]}" --profile tools build "${list[@]}"
-  if [[ $LAYOUT == live ]]; then log "after a successful deploy pin the new sources in $STACK_DIR/stage-a.vars (BACKEND_DIR, FRONTEND_PRINT_DIR, BE_GIT_SHA, FE_PRINT_GIT_SHA)"; fi
 }
 
 # Rollback point of an image: --to TAG if given, else :prev, else the newest keep-rollback-* tag. Prints the tag (nothing if none).
@@ -346,7 +438,8 @@ else SVCS=("$TARGET"); fi
 log "mode=$MODE services=${SVCS[*]} env=$ENV_FILE before: A=$(http_code 4000) B=$(http_code 4001)"
 
 case $MODE in
-  build)    for s in "${SVCS[@]}"; do tag_prev "$s"; done; do_build "${SVCS[@]}" ;;
+  build)    preflight_build "${SVCS[@]}"
+            for s in "${SVCS[@]}"; do tag_prev "$s"; done; do_build "${SVCS[@]}" ;;
   rollback) RB=(); for s in "${SVCS[@]}"; do do_rollback_tags "$s" && RB+=("$s"); done
             SVCS=("${RB[@]}")
             if (( ${#SVCS[@]} == 0 )); then log "nothing to roll back: none of the requested services has a rollback point"; (( DRY )) && exit 0; exit 1; fi
