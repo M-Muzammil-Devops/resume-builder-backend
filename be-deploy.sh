@@ -42,14 +42,16 @@
 #         An existing build/<name> dir is reused (a sha never changes). Nothing is ever deleted.
 #         BE_GIT_SHA[_RENDERER|_OFFICE] / FE_PRINT_GIT_SHA (/version, version.json) are set from those shas.
 # Layout (detected, nothing to configure):
-#   setup   a server built by setup-server.sh: compose project "resume-builder", $STACK_DIR/docker-compose.yml, .env + services.env in
-#           $STACK_DIR (default ~/cvotter-stack), repos next to each other (the folder of this script = the backend repo).
-#   live    the staged rb-slim layout: when $STACK_DIR/stageD.vars exists it is sourced (project rb-slim, docker-compose.yml +
-#           docker-compose.stage-a.yml, build dirs pinned in stage-a.vars).
+#   stack   the repo layout written by deploy/stack/setup-server.sh: <base>/stack/layout.env exists (<base> = the folder above
+#           this repo, or RB_LAYOUT=/path/layout.env). Paths, project (default cvotter), networks, container names and ports
+#           all come from layout.env; compose = deploy/stack/docker-compose.yml of THIS repo; every "up" goes through
+#           stack-lib.sh rb_up (refuses if the app config could touch db/redis; checks db/redis id+StartedAt before/after).
+#   live    the legacy rb-slim layout: when $STACK_DIR/stageD.vars exists (default ~/cvotter-stack) it is sourced (project
+#           rb-slim, docker-compose.yml + docker-compose.stage-a.yml). Kept only as the rollback path until adoption.
 # Compose file: the repo's deploy/stack/docker-compose.yml (live layout: with $STACK_DIR/docker-compose.stage-a.yml on top, project
 # rb-slim; STACK_COMPOSE overrides the path). Pre-flight (the SAME in --dry-run): docker compose config must resolve every service to
 # the planned <build dir>/Dockerfile, the stage + helper files must exist in the tree; a failing check makes --dry-run exit 1.
-# Containers: be-api-a (:4000), be-api-b (:4001), be-renderer, be-office, fe-print.
+# Containers: be-api-a (:$API_A_PORT), be-api-b (:$API_B_PORT), be-renderer, be-office, fe-print.
 # NEVER run deploy/deploy.sh or any old update script (they start the systemd backend on :4000 and recreate db/frontends with old names).
 # Tags per image (resume-builder-{api,migrate,renderer,office,frontend-print}): latest, prev, rollback-1, rollback-2.
 # =============================================================================
@@ -70,26 +72,31 @@ HEALTH_WAIT=${HEALTH_WAIT:-120}
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BACKEND_REPO=${BACKEND_REPO:-$SCRIPT_DIR}            # the repo this script lives in
 BASE_DIR=${BASE_DIR:-$(dirname "$BACKEND_REPO")}
-STACK_DIR=${STACK_DIR:-$BASE_DIR/cvotter-stack}
-if [[ -f "$STACK_DIR/stageD.vars" ]]; then
-  LAYOUT=live
-  # shellcheck source=/dev/null
-  . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
-  STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/docker-compose.yml}
-  [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found (backend branch without deploy/stack?)" >&2; exit 1; }
-  # same project and overlay as stage-a.vars, but the repo compose (builds the repo Dockerfile) instead of $STACK_DIR/docker-compose.yml
-  C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE" -f "$STACK_DIR/docker-compose.stage-a.yml")
+RB_LAYOUT=${RB_LAYOUT:-$BASE_DIR/stack/layout.env}
+CTR_PREFIX=""; API_A_PORT=4000; API_B_PORT=4001
+if [[ -f "$RB_LAYOUT" ]]; then
+  LAYOUT=stack
+  # shellcheck source=deploy/stack/stack-lib.sh
+  . "$SCRIPT_DIR/deploy/stack/stack-lib.sh"
+  rb_load_layout "$RB_LAYOUT" || exit 1
+  RB_COMPOSE_FILE=$SCRIPT_DIR/deploy/stack/docker-compose.yml   # this repo's compose (what is being deployed)
+  rb_load_layout "$RB_LAYOUT" || exit 1
+  [[ "$BACKEND_DIR" -ef "$BACKEND_REPO" ]] || echo "WARNING: layout BACKEND_DIR=$BACKEND_DIR is not this repo ($BACKEND_REPO)" >&2
+  BACKEND_DIR=$BACKEND_REPO
+  C=("${RB_C[@]}")
 else
-  LAYOUT=setup                  # exactly what setup-server.sh creates
-  FRONTEND_DIR=${FRONTEND_DIR:-$BASE_DIR/resume-builder-frontend}
-  DATA_DIR=${DATA_DIR:-$BASE_DIR/resume-builder-data}
-  SIGN_DIR=${SIGN_DIR:-/var/lib/rb-sign}
-  GEOIP_DIR=${GEOIP_DIR:-$BACKEND_REPO/data/geoip}
-  ENV_FILE=${ENV_FILE:-$STACK_DIR/.env}
-  SERVICES_ENV=${SERVICES_ENV:-$STACK_DIR/services.env}
-  BACKEND_DIR=${BACKEND_DIR:-$BACKEND_REPO}
-  FRONTEND_PRINT_DIR=${FRONTEND_PRINT_DIR:-$FRONTEND_DIR}
-  C=(docker compose --project-name resume-builder --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_DIR/docker-compose.yml")
+  STACK_DIR=${STACK_DIR:-$BASE_DIR/cvotter-stack}
+  if [[ -f "$STACK_DIR/stageD.vars" ]]; then
+    LAYOUT=live
+    # shellcheck source=/dev/null
+    . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
+    STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/docker-compose.legacy-rb-slim.yml}
+    [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found" >&2; exit 1; }
+    # same project and overlay as stage-a.vars (legacy rb-slim compose kept in the repo for this rollback path)
+    C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE" -f "$STACK_DIR/docker-compose.stage-a.yml")
+  else
+    echo "ERROR: no layout: neither $RB_LAYOUT (run deploy/stack/setup-server.sh) nor $STACK_DIR/stageD.vars (legacy)" >&2; exit 1
+  fi
 fi
 BE_GIT_SHA=${BE_GIT_SHA:-}; FE_PRINT_GIT_SHA=${FE_PRINT_GIT_SHA:-}
 export STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR BACKEND_DIR FRONTEND_PRINT_DIR BE_GIT_SHA FE_PRINT_GIT_SHA
@@ -161,6 +168,15 @@ url_safe_check() {
 if (( DRY == 0 )); then exec 9>/tmp/be-deploy.lock; flock -n 9 || die "another be-deploy.sh is already running"; fi
 
 run() { if (( DRY )); then log "DRY-RUN would run: $*"; else "$@"; fi; }
+# cup SERVICE: recreate one service. stack layout: guarded rb_up (never db/redis; db/redis id+StartedAt checked before/after)
+cup() {
+  if [[ $LAYOUT == stack ]]; then
+    if (( DRY )); then rb_up --dry --force-recreate "$1" | while read -r l; do log "$l"; done; return 0; fi
+    rb_up --force-recreate "$1"
+  else
+    run "${C[@]}" up -d --no-deps --no-build --force-recreate "$1"
+  fi
+}
 
 id_of() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
 http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$1/health" || true; }
@@ -194,7 +210,7 @@ images_for() { # service -> image repos it owns
   esac
 }
 ctr_of() { # service -> container name (Stage D names)
-  case "$1" in api) echo be-api-a ;; api-b) echo be-api-b ;; renderer) echo be-renderer ;; office) echo be-office ;; print) echo fe-print ;; esac
+  case "$1" in api) echo "${CTR_PREFIX}be-api-a" ;; api-b) echo "${CTR_PREFIX}be-api-b" ;; renderer) echo "${CTR_PREFIX}be-renderer" ;; office) echo "${CTR_PREFIX}be-office" ;; print) echo "${CTR_PREFIX}fe-print" ;; esac
 }
 running_image() { docker inspect -f '{{.Image}}' "$(ctr_of "$1")" 2>/dev/null || true; }
 
@@ -381,7 +397,7 @@ plan_print() {
   local v why
   case $PRINT_REF in
     follow) v=$FE_REF; why="follows FE_REF ($SRC_FE); PRINT_REF=follow from $SRC_PRINT" ;;
-    live)   v=$(docker exec fe-print cat /app/public/version.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)
+    live)   v=$(docker exec "${CTR_PREFIX}fe-print" cat /app/public/version.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)
             if [[ -n $v ]]; then why="live version.json of fe-print; PRINT_REF=live from $SRC_PRINT"
             else v=$FE_REF; why="no running fe-print to read, so FE_REF ($SRC_FE)"; warn "print: cannot read the live fe-print version.json, using FE_REF $FE_REF"; fi ;;
     *)      v=$PRINT_REF; why="PRINT_REF from $SRC_PRINT" ;;
@@ -471,45 +487,46 @@ do_rollback_tags() { # service
 roll_api() {
   if [[ $MODE == build && $SKIP_MIGRATE == 0 ]]; then
     log "migrate: prisma migrate deploy (one-off container)"
+    if [[ $LAYOUT == stack ]]; then rb_data_ready 60 || die "db/redis not healthy; nothing was restarted"; rb_guard || die "guard refused"; fi
     run "${C[@]}" --profile tools run --rm --no-deps migrate || die "migration failed; nothing was restarted"
   fi
   # B first: it is the backup (stage A: the canary). Needs A (or the old systemd backend) serving.
-  if [[ $(http_code 4000) == 200 || $B_ONLY == 1 ]]; then
-    log "recreating api-b (:4001)"
-    run "${C[@]}" up -d --no-deps --no-build --force-recreate api-b
-    wait_port 4001 api-b || { log "ABORT: api-b unhealthy; api A untouched. logs: docker logs --tail 100 be-api-b"; exit 1; }
+  if [[ $(http_code "$API_A_PORT") == 200 || $B_ONLY == 1 ]]; then
+    log "recreating api-b (:$API_B_PORT)"
+    cup api-b
+    wait_port "$API_B_PORT" api-b || { log "ABORT: api-b unhealthy; api A untouched. logs: docker logs --tail 100 ${CTR_PREFIX}be-api-b"; exit 1; }
   else
-    warn "api A (:4000) is down: rolling A first while B serves"
+    warn "api A (:$API_A_PORT) is down: rolling A first while B serves"
   fi
   [[ $B_ONLY == 1 ]] && return 0
   if systemctl is-active --quiet resume-builder-backend 2>/dev/null; then
-    die "systemd resume-builder-backend still owns :4000; finish cutover stage D first (api-b is updated)"
+    die "systemd resume-builder-backend still owns :$API_A_PORT; finish cutover stage D first (api-b is updated)"
   fi
-  [[ $(http_code 4001) == 200 ]] || die "api-b (:4001) not serving; refusing to restart api A"
-  log "recreating api (:4000) while api-b serves"
-  run "${C[@]}" up -d --no-deps --no-build --force-recreate api
-  wait_port 4000 api || { log "ABORT: api A unhealthy; api-b keeps serving. Rollback: $0 --rollback api"; exit 1; }
+  [[ $(http_code "$API_B_PORT") == 200 ]] || die "api-b (:$API_B_PORT) not serving; refusing to restart api A"
+  log "recreating api (:$API_A_PORT) while api-b serves"
+  cup api
+  wait_port "$API_A_PORT" api || { log "ABORT: api A unhealthy; api-b keeps serving. Rollback: $0 --rollback api"; exit 1; }
 }
 
 roll_print() {
   log "recreating frontend-print (print view; PDFs pause ~5-10 s)"
-  run "${C[@]}" up -d --no-deps --no-build --force-recreate frontend-print
-  wait_container fe-print || { log "ABORT: frontend-print unhealthy. Rollback: $0 --rollback print"; exit 1; }
+  cup frontend-print
+  wait_container "${CTR_PREFIX}fe-print" || { log "ABORT: frontend-print unhealthy. Rollback: $0 --rollback print"; exit 1; }
 }
 
 roll_renderer() {
   log "recreating renderer (resume/letter PDFs pause ~10-20 s)"
-  run "${C[@]}" up -d --no-deps --no-build --force-recreate renderer
+  cup renderer
   if [[ $PRINT_MODE == netns ]]; then   # shares the renderer's netns: must follow it
-    run "${C[@]}" up -d --no-deps --no-build --force-recreate frontend-print
+    cup frontend-print
   fi
-  wait_container be-renderer || { log "ABORT: renderer unhealthy. Rollback: $0 --rollback renderer"; exit 1; }
+  wait_container "${CTR_PREFIX}be-renderer" || { log "ABORT: renderer unhealthy. Rollback: $0 --rollback renderer"; exit 1; }
 }
 
 roll_office() {
   log "recreating office (Word/Excel->PDF pauses ~5-10 s)"
-  run "${C[@]}" up -d --no-deps --no-build --force-recreate office
-  wait_container be-office || { log "ABORT: office unhealthy. Rollback: $0 --rollback office"; exit 1; }
+  cup office
+  wait_container "${CTR_PREFIX}be-office" || { log "ABORT: office unhealthy. Rollback: $0 --rollback office"; exit 1; }
 }
 
 cleanup() { # dry
@@ -540,7 +557,7 @@ if [[ $MODE == cleanup ]]; then cleanup "$DRY"; exit 0; fi
 if [[ $TARGET == all ]]; then
   if [[ $PRINT_MODE == http ]]; then SVCS=(print renderer office api); else SVCS=(renderer office api); fi
 else SVCS=("$TARGET"); fi
-log "layout=$LAYOUT mode=$MODE services=${SVCS[*]} BE_REF=$BE_REF ($SRC_BE) FE_REF=$FE_REF ($SRC_FE) env=$ENV_FILE before: A=$(http_code 4000) B=$(http_code 4001)"
+log "layout=$LAYOUT mode=$MODE services=${SVCS[*]} BE_REF=$BE_REF ($SRC_BE) FE_REF=$FE_REF ($SRC_FE) env=$ENV_FILE before: A=$(http_code "$API_A_PORT") B=$(http_code "$API_B_PORT")"
 
 case $MODE in
   build)    preflight_build "${SVCS[@]}"
@@ -586,8 +603,8 @@ for s in "${SVCS[@]}"; do
   esac
 done
 
-log "done: A=$(http_code 4000) B=$(http_code 4001) renderer=$(health_of be-renderer) office=$(health_of be-office) print=$(health_of fe-print)"
-curl -s --max-time 5 http://127.0.0.1:4000/version || true; echo
+log "done: A=$(http_code "$API_A_PORT") B=$(http_code "$API_B_PORT") renderer=$(health_of "${CTR_PREFIX}be-renderer") office=$(health_of "${CTR_PREFIX}be-office") print=$(health_of "${CTR_PREFIX}fe-print")"
+curl -s --max-time 5 "http://127.0.0.1:$API_A_PORT/version" || true; echo
 [[ $MODE != rollback ]] && { cleanup "$DRY" || warn "cleanup failed (deploy itself succeeded)"; }
 if (( DRY )); then
   if (( DRYFAIL )); then log "DRY-RUN finished: nothing was changed, but a pre-flight check FAILED (see above): a real run would stop"; exit 1; fi

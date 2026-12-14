@@ -1,57 +1,54 @@
-# deploy/stack - CVotter server stack (compose + nginx + templates)
+# deploy/stack - the CVotter server layout (repo-based "stack" layout, 2026-12-14)
 
-Everything a fresh Ubuntu server needs besides your own `.env`:
+Everything a server needs is in the two repos. One base dir (default `~/cvotter-prod`), nothing in `~/cvotter-stack` or `~/resume-builder-*`:
 
-| File | What |
+| path | what |
 |---|---|
-| `setup-server.sh` | one-shot, idempotent setup (Docker, nginx, certbot, data dirs, build, migrate, start, health checks) |
-| `docker-compose.yml` | the slim stack: postgres, redis, api A/B, renderer, office, frontend A/B, frontend-print; backend images build from the repo `Dockerfile` |
-| `docker-compose.print-netns.yml` | documented fallback for the print view (netns mode) |
-| `.env.example` | app settings template (secrets empty: fill them in your own `.env`, never commit it) |
-| `services.env.example` | RENDERER_SECRET / OFFICE_SECRET template (setup-server.sh generates them) |
-| `nginx/` | site template (TLS + bootstrap), Cloudflare real-IP, brotli, header snippet |
+| <base>/backend | git checkout of resume-builder-backend (Dockerfile, be-deploy.sh, deploy/stack/*) |
+| <base>/frontend | git checkout of resume-builder-frontend (Dockerfile, fe-deploy.sh, public/ incl. fonts) |
+| <base>/stack/layout.env | paths, project names, networks, container names, ports (NO secrets; see layout.env.example) |
+| <base>/stack/.env, services.env | app .env + RENDERER_SECRET/OFFICE_SECRET, chmod 600 (copies) |
+| <base>/stack/build, logs | be-deploy build exports, adopt.sh logs |
+| <base>/data | uploads + geoip (the live server keeps uploads in /home/ubuntu/resume-builder-data via --data-dir) |
 
-Fresh server:
+## Files
+- docker-compose.yml - APP stack: frontend A/B, api A/B, migrate (profile tools), renderer, frontend-print, office (+ canary). Project RB_PROJECT (default cvotter). NO postgres/redis, no depends_on on them, all networks external.
+- docker-compose.data.yml - postgres + redis ONLY, project RB_DATA_PROJECT (default cvotter-data). Same settings as the live rb-db-postgres/rb-redis; external volumes resume-builder_pgdata/redisdata and network resume-builder_default.
+- docker-compose.legacy-rb-slim.yml - the pre-2026-12-14 compose, used ONLY by be-deploy.sh's legacy "live" layout (~/cvotter-stack/stageD.vars) as the rollback path until adoption. Delete it after the old layout is gone.
+- stack-lib.sh - shared helpers: rb_load_layout, rb_guard, rb_up, rb_data_ready, rb_data_fingerprint, rb_ctr_fingerprint.
+- setup-server.sh - explicit opt-in steps with --dry-run (see --help). Default preset --adopt: checkout,env,layout,dirs,geoip,check.
+- adopt.sh - moves running containers into the new project one at a time, health-gated, with auto-restore and --restore.
+- nginx/, services.env.example, .env.example, docker-compose.print-netns.yml (fallback print design).
 
-    git clone -b staging https://github.com/M-Muzammil-Devops/resume-builder-backend.git ~/resume-builder-backend
-    ~/resume-builder-backend/deploy/stack/setup-server.sh --env-file ~/cvotter.env --domain cvotter.com --email you@example.com
+## DB/redis can never be touched by an app deploy
+1. They are not in the app compose file at all (and not reachable by depends_on).
+2. rb_guard refuses any app compose config (all profiles) that has a postgres/redis service, a container_name equal to DB_CONTAINER/REDIS_CONTAINER, a depends_on on them or a mount of their volumes, and refuses when the app project is the project that owns the db/redis containers.
+3. rb_up (used by be-deploy, fe-deploy, adopt and setup) only accepts app service names, always runs `up -d --no-deps --no-build`, waits for db/redis health (never starts them), and compares the db/redis container id + StartedAt before/after (any change = FATAL, exit 2).
+4. setup-server.sh --steps data starts db/redis only when their containers do not exist (any project), with --no-recreate; their volumes/network are external, so even `down -v` on the data project cannot delete data.
 
-The script clones the frontend, copies these files to `~/cvotter-stack` (existing stack files are never overwritten), builds the
-images from the Dockerfiles inside the repos and installs itself as `~/setup-server.sh`.
+## Adopting the live server (one-time)
+```
+# 1. fresh checkouts + layout (no containers touched)
+git clone -b staging https://github.com/M-Muzammil-Devops/resume-builder-backend.git ~/cvotter-prod/backend
+~/cvotter-prod/backend/deploy/stack/setup-server.sh --adopt --base-dir ~/cvotter-prod --project cvotter   --env-from ~/resume-builder-backend/.env --services-env-from ~/cvotter-stack/services.env   --geoip-from ~/resume-builder-backend/data/geoip/dbip-city-lite.mmdb --data-dir /home/ubuntu/resume-builder-data   --render-network rb-slim_render --office-network rb-slim_office --dry-run      # then again without --dry-run
+# 2. preview, then adopt one service at a time (or all, in this order)
+~/cvotter-prod/backend/deploy/stack/adopt.sh --dry-run all
+~/cvotter-prod/backend/deploy/stack/adopt.sh --yes api api-b frontend frontend-b renderer office frontend-print
+# undo one: adopt.sh --restore <svc>
+```
+Expected blips: api A/B and frontend A/B none (the partner serves; nginx retries / backup). renderer, office, frontend-print: none for most requests (old and new overlap on the same alias; the old one is stopped after the new one passed its gate); a request that lands on the new container in its first seconds can fail once.
 
-Re-running it is safe: `~/setup-server.sh` and the nginx snippets/conf.d files are skipped when identical; when they differ the
-old file is first saved as `<file>.bak-YYYYmmdd-HHMMSS` (nginx loads only `*.conf`, so the backups are never loaded).
+After adoption nothing reads ~/cvotter-stack, ~/resume-builder-backend or ~/resume-builder-frontend at runtime. Before deleting them: remove the stopped *-pre-adopt-* containers (they bind-mount the old fonts path), and note that rb-db-postgres/rb-redis keep their old compose labels (no mounts from the old paths; replacing them with docker-compose.data.yml is a separate approved step).
 
-What the script creates (and the only things the deploy scripts need): project `resume-builder`, `~/cvotter-stack/{docker-compose.yml,.env,services.env}`,
-`~/resume-builder-backend`, `~/resume-builder-frontend`, `~/resume-builder-data`, `/var/lib/rb-sign`. Containers: `be-api-a`, `be-api-b`,
-`be-renderer`, `be-office`, `fe-a`, `fe-b`, `fe-print` (plus postgres/redis of the project).
+## Deploys after adoption
+- backend: `<base>/backend/be-deploy.sh [--dry-run] <api|print|renderer|office|all>` (git pull first; layout "stack" detected from <base>/stack/layout.env)
+- frontend: `<base>/frontend/fe-deploy.sh [--dry-run]`
+- Rollback: `be-deploy.sh --rollback [--to TAG] all` / `fe-deploy.sh --rollback` (keep-rollback-* tags, e.g. keep-rollback-pre-cutover-20261214).
 
-Updates afterwards (nothing else to configure; no `stageD.vars` needed):
+be-deploy.sh builds api+migrate at BE_REF (checked-out branch), renderer/office at the sha their running container reports and frontend-print at the sha fe-print reports, unless --renderer-ref/--office-ref/--print-ref/--follow-ref. The Dockerfile is always the repo's own. Neither script pulls: run git pull first.
 
-    git -C ~/resume-builder-backend pull; git -C ~/resume-builder-frontend pull   # the scripts never pull: fetch new commits first
-    ~/resume-builder-backend/be-deploy.sh --dry-run all            # preview: same checks as a real run, changes nothing
-    ~/resume-builder-backend/be-deploy.sh all                      # build + roll api / print / renderer / office
-    ~/resume-builder-backend/be-deploy.sh --rollback all           # one tag (:prev, else newest keep-rollback-*) present for ALL services, else refused
-    ~/resume-builder-frontend/fe-deploy.sh --dry-run               # preview of the whole frontend flow
-    ~/resume-builder-frontend/fe-deploy.sh                         # build + roll fe-a, then fe-b
-
-Rollback always uses ONE tag for every selected service (same OS base as the running image); if none fits it is refused and the
-available tags are listed. `--rollback --to TAG` forces a tag (services without it are not rolled, with a loud warning).
-fe-print, like renderer and office, stays at the sha the running container reports unless `--print-ref REF` or `--follow-ref`.
-
-Refs: `be-deploy.sh` builds a git archive of `BE_REF` / `FE_REF`, which default to the branch checked out in each repo (so a server set up
-with `setup-server.sh --branch X` deploys `X`); set `BE_REF=` / `FE_REF=` to deploy another ref. `fe-deploy.sh` builds the frontend working tree.
-Cleanup never removes `keep-*` or `slim-*` tags, nor any image a container uses.
-
-Which app version each backend service is built from: `api` and `migrate` at `BE_REF` (default: the checked-out branch); `renderer` and `office` stay at the
-sha their running container reports in `/app/dist/version.json` (a plain run never moves them). `--renderer-ref REF`, `--office-ref REF` or
-`--follow-ref` (both follow `BE_REF`) change that. The Dockerfile is always the repo's own; an app ref older than the repo-Dockerfile commit
-gets `Dockerfile`, `.dockerignore` and `docker/` laid over its git archive from `--tooling-ref` (default: the checkout the script runs from).
-The compose file reads `BACKEND_DIR` (api, migrate), `BACKEND_DIR_RENDERER` and `BACKEND_DIR_OFFICE` (each falls back to `BACKEND_DIR`).
-
-Both scripts auto-detect the layout: when `~/cvotter-stack/stageD.vars` exists (the staged `rb-slim` layout of the original production
-server) they use it, otherwise the layout above. Image tags `keep-*` are never removed by the cleanup.
-
-Disk: Docker build cache grows with every deploy; occasionally run `docker buildx prune --keep-storage 5GB` (it does not touch images).
-
-Never committed here: `.env`, `services.env`, certificates, keys, cloudflared config.
+## Fresh server
+```
+git clone -b staging https://github.com/M-Muzammil-Devops/resume-builder-backend.git ~/cvotter-prod/backend
+~/cvotter-prod/backend/deploy/stack/setup-server.sh --fresh --env-from ~/cvotter.env --domain cvotter.com --email you@example.com
+```
