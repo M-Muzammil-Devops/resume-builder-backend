@@ -1,5 +1,3 @@
-# LEGACY (pre-2026-12-14) compose: used ONLY by be-deploy.sh layout "live" (~/cvotter-stack/stageD.vars, project rb-slim + stage-a overlay)
-# as the rollback path until adoption. The current app compose is docker-compose.yml (no postgres/redis). Delete after adoption.
 # =============================================================================
 # CVotter (resume-builder) - FULL STACK with the SLIM 3-service backend   [DRAFT 2026-12-13]
 #

@@ -8,13 +8,30 @@ Everything a server needs is in the two repos. One base dir (default `~/cvotter-
 | <base>/frontend | git checkout of resume-builder-frontend (Dockerfile, fe-deploy.sh, public/ incl. fonts) |
 | <base>/stack/layout.env | paths, project names, networks, container names, ports (NO secrets; see layout.env.example) |
 | <base>/stack/.env, services.env | app .env + RENDERER_SECRET/OFFICE_SECRET, chmod 600 (copies) |
-| <base>/stack/build, logs | be-deploy build exports, adopt.sh logs |
+| <base>/stack/build, logs, run | be-deploy build exports, adopt.sh logs, locks + scratch files (nothing in /tmp) |
 | <base>/data | uploads + geoip (the live server keeps uploads in /home/ubuntu/resume-builder-data via --data-dir) |
+
+## Folder structure (deploy/stack)
+```
+deploy/stack/
+  README.md                    this file
+  docker-compose.yml           app stack (no db/redis)
+  docker-compose.data.yml      postgres + redis only
+  docker-compose.print-netns.yml  fallback print design (overlay)
+  stack-lib.sh                 shared helpers (sourced)
+  setup-server.sh              opt-in setup steps, --dry-run
+  adopt.sh                     per-replica adoption, health gates, auto-restore, --restore
+  layout.env.example           -> <base>/stack/layout.env   (no secrets)
+  .env.example                 -> <base>/stack/.env          (secrets, never in git)
+  services.env.example         -> <base>/stack/services.env  (secrets, never in git)
+  nginx/                       site template, bootstrap site, conf.d, snippets
+  legacy/                      rollback path until adoption only (delete afterwards)
+```
 
 ## Files
 - docker-compose.yml - APP stack: frontend A/B, api A/B, migrate (profile tools), renderer, frontend-print, office (+ canary). Project RB_PROJECT (default cvotter). NO postgres/redis, no depends_on on them, all networks external.
 - docker-compose.data.yml - postgres + redis ONLY, project RB_DATA_PROJECT (default cvotter-data). Same settings as the live rb-db-postgres/rb-redis; external volumes resume-builder_pgdata/redisdata and network resume-builder_default.
-- docker-compose.legacy-rb-slim.yml - the pre-2026-12-14 compose, used ONLY by be-deploy.sh's legacy "live" layout (~/cvotter-stack/stageD.vars) as the rollback path until adoption. Delete it after the old layout is gone.
+- legacy/ - ONLY the rollback path until adoption: docker-compose.rb-slim.yml (the pre-2026-12-14 compose that be-deploy.sh's legacy "live" layout uses with ~/cvotter-stack/stageD.vars). See legacy/README.md; delete the folder after adoption.
 - stack-lib.sh - shared helpers: rb_load_layout, rb_guard, rb_up, rb_data_ready, rb_data_fingerprint, rb_ctr_fingerprint.
 - setup-server.sh - explicit opt-in steps with --dry-run (see --help). Default preset --adopt: checkout,env,layout,dirs,geoip,check.
 - adopt.sh - moves running containers into the new project one at a time, health-gated, with auto-restore and --restore.
@@ -34,7 +51,7 @@ git clone -b staging https://github.com/M-Muzammil-Devops/resume-builder-backend
 # 2. preview, then adopt one service at a time (or all, in this order)
 ~/cvotter-prod/backend/deploy/stack/adopt.sh --dry-run all
 ~/cvotter-prod/backend/deploy/stack/adopt.sh --yes api api-b frontend frontend-b renderer office frontend-print
-# undo one: adopt.sh --restore <svc>
+# undo one: adopt.sh --restore <svc>   (old container back, the adopted one removed)
 ```
 Expected blips: api A/B and frontend A/B none (the partner serves; nginx retries / backup). renderer, office, frontend-print: none for most requests (old and new overlap on the same alias; the old one is stopped after the new one passed its gate); a request that lands on the new container in its first seconds can fail once.
 

@@ -90,9 +90,9 @@ else
     LAYOUT=live
     # shellcheck source=/dev/null
     . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
-    STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/docker-compose.legacy-rb-slim.yml}
+    STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/legacy/docker-compose.rb-slim.yml}
     [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found" >&2; exit 1; }
-    # same project and overlay as stage-a.vars (legacy rb-slim compose kept in the repo for this rollback path)
+    # same project and overlay as stage-a.vars (legacy rb-slim compose: deploy/stack/legacy/, delete after adoption)
     C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE" -f "$STACK_DIR/docker-compose.stage-a.yml")
   else
     echo "ERROR: no layout: neither $RB_LAYOUT (run deploy/stack/setup-server.sh) nor $STACK_DIR/stageD.vars (legacy)" >&2; exit 1
@@ -165,7 +165,8 @@ url_safe_check() {
 }
 [[ $MODE == cleanup ]] || url_safe_check || exit 1
 
-if (( DRY == 0 )); then exec 9>/tmp/be-deploy.lock; flock -n 9 || die "another be-deploy.sh is already running"; fi
+LOCK=/tmp/be-deploy.lock; if [[ $LAYOUT == stack ]]; then mkdir -p "$STACK_DIR/run"; LOCK=$STACK_DIR/run/be-deploy.lock; fi
+if (( DRY == 0 )); then exec 9>"$LOCK"; flock -n 9 || die "another be-deploy.sh is already running"; fi
 
 run() { if (( DRY )); then log "DRY-RUN would run: $*"; else "$@"; fi; }
 # cup SERVICE: recreate one service. stack layout: guarded rb_up (never db/redis; db/redis id+StartedAt checked before/after)
