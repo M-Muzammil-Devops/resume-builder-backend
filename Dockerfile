@@ -10,14 +10,36 @@
 # Build context = the backend repo root (self-contained: helper files live in ./docker, nothing outside the repo is needed).
 #   docker build --target <api|migrate|renderer|office> -t <tag> .      (be-deploy.sh / docker-compose.yml do exactly this)
 # All targets share the deps/build stages, so TypeScript is compiled once per build.
+# Slim 2 (2026-12-14): the runtime images no longer start from the full node image (npm, corepack, yarn, node headers, gnupg
+# leftovers ~40 MB): runtime-base = debian:trixie-slim + the identical node binary. Build stages keep the full node image (npm).
+# Per target: renderer drops the Mesa/LLVM/z3 software-GL stack that libgbm1 pulls in (~195 MB, Chrome renders with its own
+# SwiftShader), Widevine, the enterprise helper and the non-English locale paks; renderer/office/migrate ship only the node
+# packages their entrypoint can load (scripts/prune-modules.cjs); migrate no longer sits on the api image; office drops the
+# gallery, templates, wizards and icon theme. Every image carries org.opencontainers.image.revision = GIT_SHA.
 # =============================================================================
 ARG NODE_IMAGE=node:22-trixie-slim
+ARG DEBIAN_IMAGE=debian:trixie-slim
 
 # ---------- base ----------
 FROM ${NODE_IMAGE} AS base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssl ca-certificates tini \
  && rm -rf /var/lib/apt/lists/*
+ENV NODE_ENV=production NPM_CONFIG_UPDATE_NOTIFIER=false PUPPETEER_SKIP_DOWNLOAD=true
+
+# ---------- runtime-base: what every runtime target starts from (no npm/corepack/yarn) ----------
+FROM ${NODE_IMAGE} AS node-bin
+
+FROM ${DEBIAN_IMAGE} AS runtime-base
+COPY --from=node-bin /usr/local/bin/node /usr/local/bin/node
+RUN ln -s node /usr/local/bin/nodejs \
+ && groupadd --gid 1000 node && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \
+ && { echo 'path-exclude=/usr/share/doc/*'; echo 'path-include=/usr/share/doc/*/copyright'; echo 'path-exclude=/usr/share/man/*'; \
+      echo 'path-exclude=/usr/share/info/*'; echo 'path-exclude=/usr/share/lintian/*'; echo 'path-exclude=/usr/share/bug/*'; } > /etc/dpkg/dpkg.cfg.d/01-rb-nodoc \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends openssl ca-certificates tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && node --version
 ENV NODE_ENV=production NPM_CONFIG_UPDATE_NOTIFIER=false PUPPETEER_SKIP_DOWNLOAD=true
 
 # ---------- deps: everything (needed for tsc + prisma generate + migrate) ----------
@@ -61,16 +83,24 @@ RUN cd node_modules \
  && test -f @prisma/client/runtime/library.js && test -f .prisma/client/libquery_engine-debian-openssl-3.0.x.so.node
 
 # Office runner imports only fastify + dotenv (services/office -> services/common, lib/pdfServer, lib/serviceClient).
+# Slim 2: scripts/prune-modules.cjs keeps exactly the packages the entrypoint's require() graph (+ their declared dependencies) loads.
 FROM prod-modules AS modules-office
-RUN rm -rf node_modules/puppeteer-core node_modules/@puppeteer node_modules/chromium-bidi \
-      node_modules/sharp node_modules/@img node_modules/docx node_modules/@signpdf node_modules/node-forge \
-      node_modules/@google node_modules/nodemailer node_modules/@prisma node_modules/.prisma node_modules/maxmind \
-      node_modules/ioredis node_modules/pdf-lib
+COPY scripts/prune-modules.cjs /tmp/prune-modules.cjs
+COPY --from=build /app/dist ./dist
+RUN node /tmp/prune-modules.cjs node_modules --entry dist/services/office/index.js \
+ && node -e "require('./dist/services/office/app.js')" && rm -rf dist
+
+# Renderer: fastify, puppeteer-core, sharp, docx, zod, dotenv (+ their dependencies); no prisma client, pdf-lib, nodemailer, ioredis, ...
+FROM prod-modules AS modules-renderer
+COPY scripts/prune-modules.cjs /tmp/prune-modules.cjs
+COPY --from=build /app/dist ./dist
+RUN node /tmp/prune-modules.cjs node_modules --entry dist/services/renderer/index.js \
+ && node -e "require('./dist/services/renderer/app.js'); require('./dist/render/browser.js'); require('./dist/render/htmlPdf.js')" && rm -rf dist
 
 # =============================================================================
 # target: api
 # =============================================================================
-FROM base AS api
+FROM runtime-base AS api
 RUN apt-get update \
  && apt-get install -y --no-install-recommends qpdf util-linux \
  && rm -rf /var/lib/apt/lists/*
@@ -93,6 +123,8 @@ COPY --from=build --chown=1000:1000 /app/dist ./dist
 COPY --chown=1000:1000 package.json ./
 RUN mkdir -p /app/uploads /app/tmp/pdf /app/data/geoip /var/lib/rb-sign /srv/frontend-public \
  && chown -R node:node /app/uploads /app/tmp /app/data /var/lib/rb-sign && chmod 0700 /var/lib/rb-sign
+ARG GIT_SHA=
+LABEL org.opencontainers.image.revision="${GIT_SHA}" org.opencontainers.image.title="cvotter-backend-api" org.opencontainers.image.source="https://github.com/M-Muzammil-Devops/resume-builder-backend"
 USER node
 EXPOSE 4000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=5 \
@@ -101,29 +133,44 @@ ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/index.js"]
 
 # =============================================================================
-# target: migrate (one-off). Slim 2026-12-14: built ON TOP OF the api image, so it shares every api layer and only
-# adds the prisma CLI (+ schema engine), tsx for the first-run seed, the prisma folder and the TS sources the seed imports.
+# target: migrate (one-off). Slim 2 (2026-12-14): a lean image of its own (it used to sit on top of the api image and carry sharp, docx,
+# pdf-lib, ...). It ships only the prisma CLI + schema engine, tsx (first-run seed), the generated client and what prisma/seed.ts imports.
 # Same entrypoint/command/user as before: prisma migrate deploy (+ db push / seed via deploy/docker/backend-entrypoint.sh).
 # =============================================================================
 FROM deps AS migrate-modules
-RUN mkdir -p /out && cd node_modules \
- && cp -a --parents prisma @prisma/config @prisma/debug @prisma/engines @prisma/engines-version @prisma/fetch-engine \
-      @prisma/get-platform @standard-schema effect fast-check pure-rand jiti c12 chokidar readdirp citty confbox consola \
-      deepmerge-ts defu destr empathic exsolve giget node-fetch-native nypm ohash pathe perfect-debounce pkg-types rc9 tinyexec \
-      tsx esbuild @esbuild/linux-x64 .bin/prisma .bin/tsx /out/ \
- || { echo "migrate-modules: a package moved (check npm ls prisma tsx)"; exit 1; }
+COPY scripts/prune-modules.cjs /tmp/prune-modules.cjs
+COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
+COPY prisma ./prisma
+COPY src ./src
+RUN node /tmp/prune-modules.cjs node_modules --entry prisma/seed.ts --keep prisma tsx @prisma/client --bin prisma --bin tsx \
+ && ./node_modules/.bin/prisma --version >/dev/null && ./node_modules/.bin/tsx --version >/dev/null
 
-FROM api AS migrate
-USER root
-COPY --from=migrate-modules --chown=1000:1000 /out/ ./node_modules/
-COPY --chown=1000:1000 tsconfig.json ./
+FROM runtime-base AS migrate
+WORKDIR /app
+# the api defaults that matter to the seed's imports (NODE_OPTIONS / PRISMA_SYNC_SCHEMA stay empty for a one-off migration)
+ENV API_PORT=4000 \
+    NODE_OPTIONS= \
+    UPLOAD_DIR=/app/uploads \
+    PDF_WORK_DIR=/app/tmp/pdf \
+    PDF_SIGN_DIR=/var/lib/rb-sign \
+    PDF_QPDF_BIN=/usr/bin/qpdf \
+    PDF_PRLIMIT_BIN=/usr/bin/prlimit \
+    PDF_OFFICE_WRAPPER= \
+    SHUTDOWN_TIMEOUT_MS=25000 \
+    PRISMA_SYNC_SCHEMA= \
+    GEOIP_DB_PATH=/app/data/geoip/dbip-city-lite.mmdb \
+    FRONTEND_PUBLIC_DIR=/srv/frontend-public \
+    FONTS_DIR=/srv/frontend-public/fonts
+COPY --from=migrate-modules --chown=1000:1000 /app/node_modules ./node_modules
+COPY --chown=1000:1000 package.json tsconfig.json ./
 COPY --chown=1000:1000 prisma ./prisma
 COPY --chown=1000:1000 src ./src
 COPY deploy/docker/backend-entrypoint.sh /usr/local/bin/backend-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/backend-entrypoint.sh && chmod 0755 /usr/local/bin/backend-entrypoint.sh \
- && ./node_modules/.bin/prisma --version >/dev/null && ./node_modules/.bin/tsx --version >/dev/null
-# the api defaults that do not belong to a one-off migration
-ENV NODE_OPTIONS= PRISMA_SYNC_SCHEMA=
+ && mkdir -p /app/uploads /app/tmp/pdf /app/data/geoip /var/lib/rb-sign /srv/frontend-public \
+ && chown -R node:node /app/uploads /app/tmp /app/data /var/lib/rb-sign && chmod 0700 /var/lib/rb-sign
+ARG GIT_SHA=
+LABEL org.opencontainers.image.revision="${GIT_SHA}" org.opencontainers.image.title="cvotter-backend-migrate" org.opencontainers.image.source="https://github.com/M-Muzammil-Devops/resume-builder-backend"
 HEALTHCHECK NONE
 USER node
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/backend-entrypoint.sh"]
@@ -138,7 +185,7 @@ CMD ["true"]
 # build takes the current stable and FAILS unless its major == CHROME_MAJOR. To move on: bump
 # CHROME_VERSION/CHROME_MAJOR (build-arg), rebuild, run a parity run, then deploy. Never auto-updates.
 # puppeteer-core ^25 finds the binary via PUPPETEER_EXECUTABLE_PATH / CHROME_PATH (set below).
-FROM base AS renderer
+FROM runtime-base AS renderer
 ARG CHROME_VERSION=158.0.8127.36-1
 ARG CHROME_MAJOR=158
 # Fonts = the host's 32 fontconfig families (Ubuntu 24.04 packages, read-only capture 2026-12-13):
@@ -150,6 +197,10 @@ ARG CHROME_MAJOR=158
 # fonts-nanum (BUG-1882, owner-approved 2026-12-13): Hangul. Without it Chrome has no Korean glyph font (Droid Sans Fallback lacks syllables
 # such as 한), so Korean text rendered blank and its text layer lost characters.
 # The resume template fonts themselves are NOT system fonts: they come from FONTS_DIR (frontend public/fonts).
+# Slim 2: libgbm1 depends on mesa-libgallium -> libllvm19 -> libz3-4 (~195 MB of software GL that headless Chrome never loads: it
+# draws with its own SwiftShader), so those three packages are purged with --force-depends after the Chrome install. Widevine DRM,
+# the enterprise management helper, the adwaita icon theme and every locale pak except en-US / en-GB go too. Output is pixel-identical
+# (236 template PDFs + multi-script page, std + intl fixtures, parity run 2026-12-14).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl \
       fonts-liberation fonts-liberation2 fonts-dejavu-core fonts-noto-color-emoji fonts-noto-mono fonts-noto-core \
@@ -164,6 +215,10 @@ RUN apt-get update \
  && got="$(google-chrome-stable --version | grep -oE '[0-9]+' | head -1)" \
  && { [ "$got" = "${CHROME_MAJOR}" ] || { echo "Chrome major $got != pinned ${CHROME_MAJOR} (set CHROME_MAJOR to accept)"; exit 1; }; } \
  && apt-get purge -y curl && apt-get autoremove -y \
+ && for p in mesa-libgallium libllvm19 libz3-4; do if dpkg -s "$p" >/dev/null 2>&1; then dpkg --purge --force-depends "$p"; fi; done \
+ && rm -rf /opt/google/chrome/WidevineCdm /opt/google/chrome/chrome-management-service /usr/share/icons/* \
+ && find /opt/google/chrome/locales -type f ! -name 'en-US.pak' ! -name 'en-GB.pak' -delete \
+ && test -f /opt/google/chrome/locales/en-US.pak \
  && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/google-chrome.list \
  && fc-cache -f && fc-list : family | cut -d, -f1 | sort -u > /usr/share/rb-font-families.txt \
  && grep -qx 'Noto Naskh Arabic' /usr/share/rb-font-families.txt \
@@ -177,7 +232,7 @@ ENV RENDERER_HOST=0.0.0.0 \
     HOME=/tmp \
     SHUTDOWN_TIMEOUT_MS=25000 \
     NODE_OPTIONS=--max-old-space-size=192
-COPY --from=prod-modules /app/node_modules ./node_modules
+COPY --from=modules-renderer /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
 # print-proxy + entrypoint: only used by the documented netns fallback (docker-compose.print-netns.yml).
@@ -186,6 +241,8 @@ COPY deploy/docker/print-proxy.cjs /usr/local/lib/print-proxy.cjs
 COPY docker/renderer-entrypoint.sh /usr/local/bin/renderer-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/renderer-entrypoint.sh && chmod 0755 /usr/local/bin/renderer-entrypoint.sh \
  && mkdir -p /srv/fonts
+ARG GIT_SHA=
+LABEL org.opencontainers.image.revision="${GIT_SHA}" org.opencontainers.image.title="cvotter-backend-renderer" org.opencontainers.image.source="https://github.com/M-Muzammil-Devops/resume-builder-backend"
 USER 10001:10001
 EXPOSE 4100
 HEALTHCHECK --interval=20s --timeout=5s --start-period=30s --retries=5 \
@@ -197,13 +254,18 @@ CMD ["node", "dist/services/renderer/index.js"]
 # target: office (LibreOffice runner; compose adds read_only + tmpfs + pids limit + internal network)
 # Slim 2026-12-14: -nogui packages (Writer for doc/docx/odt/rtf/txt, Calc for xls/xlsx/ods/csv), --no-install-recommends.
 # fonts-noto-core (owner-approved 2026-12-13): Noto Naskh Arabic so Urdu/Arabic in Word/Excel -> PDF is not tofu.
+# Slim 2: the icon theme (libreoffice-style-colibre), the gallery, the document templates and the wizards are never used by a headless
+# conversion and are removed (output pixel-identical on docx/xlsx/csv/rtf/txt incl. Urdu RTL). Do NOT remove libreoffice-uiconfig-*:
+# without them every conversion fails with CONVERT_FAILED (tested).
 # =============================================================================
-FROM base AS office
+FROM runtime-base AS office
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       libreoffice-core-nogui libreoffice-writer-nogui libreoffice-calc-nogui util-linux \
       fonts-liberation fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core \
       fonts-noto-core fontconfig \
+ && dpkg --purge --force-depends libreoffice-style-colibre \
+ && rm -rf /usr/lib/libreoffice/share/gallery /usr/lib/libreoffice/share/template /usr/lib/libreoffice/share/wizards \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 10001 rb && useradd -u 10001 -g rb -d /tmp -s /usr/sbin/nologin rb
 COPY docker/fontconfig-urdu.conf /etc/fonts/conf.d/99-rb-urdu.conf
@@ -229,6 +291,8 @@ ENV OFFICE_HOST=0.0.0.0 \
 COPY --from=modules-office /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
+ARG GIT_SHA=
+LABEL org.opencontainers.image.revision="${GIT_SHA}" org.opencontainers.image.title="cvotter-backend-office" org.opencontainers.image.source="https://github.com/M-Muzammil-Devops/resume-builder-backend"
 USER 10001:10001
 EXPOSE 4200
 HEALTHCHECK --interval=20s --timeout=5s --start-period=20s --retries=5 \
