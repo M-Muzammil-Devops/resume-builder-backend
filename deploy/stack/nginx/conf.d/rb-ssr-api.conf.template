@@ -1,0 +1,47 @@
+# -----------------------------------------------------------------------------
+# CVotter - nginx loopback listener for the frontends' SERVER-SIDE (SSR) calls to the API.   TEMPLATE
+# Installed by setup-server.sh --steps nginx-ssr as /etc/nginx/conf.d/rb-ssr-api.conf, then nginx -t, then reload (never restart).
+# It adds ONE new file and changes no existing nginx file; the site (resume-builder.conf) is not touched.
+#
+# Why: the frontends call the API from the server (API_INTERNAL_URL = BACKEND_INTERNAL_URL). Pinned to one api container that
+# call fails for ~7 s every time that container is replaced. Pointed at this listener it is balanced over api A and api-b
+# with PASSIVE failover: a refused/failed connection is retried on the other replica at once, and a replica that failed is
+# skipped for fail_timeout. Replacing either api container therefore causes no SSR error.
+#
+# Placeholders (setup-server.sh): __SSR_PORT__ (default 4090), __API_PRIMARY__ / __API_BACKUP__ (127.0.0.1:API_A_PORT / API_B_PORT).
+# Loopback only (127.0.0.1): not reachable from outside. No access log (internal traffic).
+# -----------------------------------------------------------------------------
+upstream rb_ssr_api {
+    server __API_PRIMARY__ max_fails=1 fail_timeout=5s;
+    server __API_BACKUP__  max_fails=1 fail_timeout=5s;
+    keepalive 16;
+}
+
+server {
+    listen 127.0.0.1:__SSR_PORT__;
+    server_name _;
+    access_log off;
+    server_tokens off;
+    client_max_body_size 101m;
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_connect_timeout 2s;      # loopback: a dead replica is noticed at once and the other one is tried
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+
+    location = /nginx-health {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        proxy_pass http://rb_ssr_api;
+        # connection refused / reset / timeout / 502 / 503 -> the other replica (idempotent requests; nginx never
+        # re-sends a request that may already have been processed unless it is idempotent)
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
+    }
+}

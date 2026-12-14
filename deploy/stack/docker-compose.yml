@@ -72,10 +72,11 @@ services:
       NODE_OPTIONS: --max-old-space-size=192
       HOSTNAME: 127.0.0.1
       PORT: ${FE_A_PORT:?FE_A_PORT must be set (layout.env)}
-      # SSR calls go to api A (127.0.0.1:$API_A_PORT). Optional failover: BACKEND_INTERNAL_URL=http://127.0.0.1:4090
-      # (nginx loopback listener, A -> B).
-      API_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://127.0.0.1:${API_A_PORT}}
-      API_URL: ${BACKEND_INTERNAL_URL:-http://127.0.0.1:${API_A_PORT}}
+      # Server-side (SSR) calls to the API go through the nginx loopback listener (127.0.0.1:SSR_API_PORT, default 4090):
+      # it balances api A / api-b with passive failover, so replacing one api replica causes no SSR error. Required
+      # (layout.env: BACKEND_INTERNAL_URL); install the listener first: setup-server.sh --steps nginx-ssr.
+      API_INTERNAL_URL: ${BACKEND_INTERNAL_URL:?BACKEND_INTERNAL_URL must be set (layout.env, see layout.env.example)}
+      API_URL: ${BACKEND_INTERNAL_URL:?BACKEND_INTERNAL_URL must be set (layout.env)}
       NEXT_PUBLIC_SITE_URL: ${APP_URL:?APP_URL must be set}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/robots.txt').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

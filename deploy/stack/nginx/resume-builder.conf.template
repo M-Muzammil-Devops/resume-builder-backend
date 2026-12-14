@@ -9,7 +9,7 @@
 #   - /rb-api/* locations retry the other backend on connect error / timeout (non-idempotent requests
 #     are only retried when nothing was sent yet, which is nginx's default)
 #   - SSL lines are part of the template (certbot certonly --webroot), plus an ACME webroot location
-#   - optional loopback listener 127.0.0.1:4090 for frontend SSR -> API with the same failover
+#   - the loopback listener for the frontends' SSR calls (127.0.0.1:4090) is a separate file: conf.d/rb-ssr-api.conf.template
 # Placeholders: __SERVER_NAME__ (e.g. "cvotter.com www.cvotter.com"), __CERT_NAME__ (e.g. cvotter.com),
 #               __API_PRIMARY__ / __API_BACKUP__ (e.g. 127.0.0.1:4000 / 127.0.0.1:4001)
 # Needs: /etc/nginx/conf.d/cloudflare-realip.conf (defines zone rb_pdf_up), conf.d/rb-brotli.conf,
@@ -260,25 +260,5 @@ server {
     }
     location / {
         return 301 https://$host$request_uri;
-    }
-}
-
-# Optional loopback-only API entry for the frontend's server-side calls (BACKEND_INTERNAL_URL=
-# http://127.0.0.1:4090): same A -> B failover as /rb-api/. Not reachable from outside (127.0.0.1).
-server {
-    listen 127.0.0.1:4090;
-    server_name _;
-    access_log off;
-    client_max_body_size 101m;
-    proxy_request_buffering off;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header Connection "";
-    proxy_read_timeout 300s;
-    proxy_send_timeout 300s;
-    location / {
-        proxy_pass http://rb_backend;
-        proxy_next_upstream error timeout;
-        proxy_next_upstream_tries 2;
     }
 }

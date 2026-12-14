@@ -27,12 +27,15 @@
 #   build     build all images from the checkouts                                                          (fresh)
 #   migrate   prisma migrate deploy (one-off migrate container)                                            (fresh)
 #   up        start the app containers (refuses when any container name already exists: use adopt.sh)    (fresh)
-#   nginx     install nginx snippets/conf.d/site; nginx -t, then reload (never restart). cloudflared is never touched
+#   nginx-ssr install ONLY the loopback API listener for the frontends' SSR calls (/etc/nginx/conf.d/rb-ssr-api.conf, 127.0.0.1:
+#             --ssr-port, default 4090; balances api A / api-b with passive failover); nginx -t, then reload. Touches no other
+#             nginx file. Needed BEFORE adopt.sh moves the frontends (they call the API through it)
+#   nginx     install nginx snippets/conf.d/site (+ the SSR listener); nginx -t, then reload (never restart). cloudflared is never touched
 #   tls       Let's Encrypt certificate (webroot) + reload                                                  (fresh)
 #   check     read-only: layout, env files, compose config + db/redis guard, images, health of the containers
 # Presets:
-#   --adopt  (DEFAULT) checkout,env,layout,dirs,geoip,check   -> then run deploy/stack/adopt.sh to move the running
-#            containers into the new project. No nginx, no chown, no migrate, no up, no data, no builds.
+#   --adopt  (DEFAULT) checkout,env,layout,dirs,geoip,check   -> then (explicitly) --steps nginx-ssr, then deploy/stack/adopt.sh to
+#            move the running containers into the new project. No nginx, no chown, no migrate, no up, no data, no builds.
 #   --fresh  packages,checkout,env,layout,networks,dirs,chown,geoip,data,build,migrate,up,nginx,tls,check (new server)
 #
 # Options:
@@ -46,10 +49,12 @@
 #   --db-network N --render-network N --office-network N     (defaults resume-builder_default, <project>_render/_office)
 #   --db-container N --redis-container N --pgdata-volume N --redisdata-volume N   (defaults: the live names)
 #   --ctr-prefix P          container name prefix (test stacks only); --api-ports A,B (4000,4001); --fe-ports A,B (3000,3001)
+#   --ssr-port N            loopback port of the nginx SSR->API listener (4090); the frontends get BACKEND_INTERNAL_URL=http://127.0.0.1:N
 #   --db-host-port N --redis-host-port N   loopback ports published by the data stack (5432, 6379)
 #   --domain NAME --email ADDR   nginx/tls steps; --restore-db FILE (data step, ONLY into an empty db); --sign-keys TAR
 #   --force-env --force-layout   replace an existing different file (old one kept as *.bak-<ts>)
-#   --allow-legacy-paths    allow base paths that are the old live checkouts (~/resume-builder-*, ~/cvotter-stack): refused by default
+#   --allow-legacy-paths    allow base paths that are, or lie inside, the old live locations (~, ~/zdt, ~/resume-builder-backend,
+#                           ~/resume-builder-frontend, ~/cvotter-stack): refused by default
 #   --dry-run               print every action, change nothing
 # Secrets are never printed. Private repos: deploy key or git credential helper first.
 # =============================================================================
@@ -62,7 +67,7 @@ FE_REPO=https://github.com/M-Muzammil-Devops/resume-builder-frontend.git
 ENV_SRC=""; SVC_SRC=""; GEOIP_SRC=""; DATA_DIR_ARG=""; SIGN_DIR=/var/lib/rb-sign
 DB_NETWORK=resume-builder_default; RENDER_NETWORK=""; OFFICE_NETWORK=""
 DB_CONTAINER=rb-db-postgres; REDIS_CONTAINER=rb-redis; PGDATA_VOLUME=resume-builder_pgdata; REDISDATA_VOLUME=resume-builder_redisdata
-CTR_PREFIX=""; API_PORTS=4000,4001; FE_PORTS=3000,3001; DB_HOST_PORT=5432; REDIS_HOST_PORT=6379; BE_BRANCH=""; FE_BRANCH=""
+CTR_PREFIX=""; API_PORTS=4000,4001; FE_PORTS=3000,3001; SSR_PORT=4090; DB_HOST_PORT=5432; REDIS_HOST_PORT=6379; BE_BRANCH=""; FE_BRANCH=""
 DOMAIN_ARG=""; EMAIL_ARG=""; RESTORE_DB=""; SIGN_TAR=""; FORCE_ENV=0; FORCE_LAYOUT=0; ALLOW_LEGACY=0
 
 log()  { printf '[setup] %s\n' "$*"; }
@@ -101,6 +106,7 @@ while [[ $# -gt 0 ]]; do
     --ctr-prefix) CTR_PREFIX="$2"; shift 2 ;;
     --api-ports) API_PORTS="$2"; shift 2 ;;
     --fe-ports) FE_PORTS="$2"; shift 2 ;;
+    --ssr-port) SSR_PORT="$2"; shift 2 ;;
     --domain) DOMAIN_ARG="$2"; shift 2 ;;
     --email) EMAIL_ARG="$2"; shift 2 ;;
     --restore-db) RESTORE_DB="$2"; shift 2 ;;
@@ -118,7 +124,7 @@ case $PRESET in
   fresh) DEFAULT_STEPS=packages,checkout,env,layout,networks,dirs,chown,geoip,data,build,migrate,up,nginx,tls,check ;;
 esac
 STEPS=${STEPS:-$DEFAULT_STEPS}
-ALL_STEPS=" packages checkout env layout networks dirs chown geoip data build migrate up nginx tls check "
+ALL_STEPS=" packages checkout env layout networks dirs chown geoip data build migrate up nginx-ssr nginx tls check "
 for s in ${STEPS//,/ }; do [[ $ALL_STEPS == *" $s "* ]] || die "unknown step '$s' (valid:$ALL_STEPS)"; done
 has() { [[ ",$STEPS," == *",$1,"* ]]; }
 
@@ -132,14 +138,17 @@ RENDER_NETWORK=${RENDER_NETWORK:-${RB_PROJECT}_render}; OFFICE_NETWORK=${OFFICE_
 API_A_PORT=${API_PORTS%%,*}; API_B_PORT=${API_PORTS#*,}; FE_A_PORT=${FE_PORTS%%,*}; FE_B_PORT=${FE_PORTS#*,}
 for v in "$RB_PROJECT" "$RB_DATA_PROJECT"; do [[ $v =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid project name '$v'"; done
 [[ $RB_PROJECT != "$RB_DATA_PROJECT" ]] || die "--project and --data-project must differ"
-for p in "$API_A_PORT" "$API_B_PORT" "$FE_A_PORT" "$FE_B_PORT" "$DB_HOST_PORT" "$REDIS_HOST_PORT"; do [[ $p =~ ^[0-9]+$ ]] || die "invalid port '$p'"; done
-# never collide with the old live checkouts / stack dir (they are the rollback path)
+for p in "$API_A_PORT" "$API_B_PORT" "$FE_A_PORT" "$FE_B_PORT" "$DB_HOST_PORT" "$REDIS_HOST_PORT" "$SSR_PORT"; do [[ $p =~ ^[0-9]+$ ]] || die "invalid port '$p'"; done
+# never collide with the old live locations (they are the rollback path): the base dir and every path derived from it must not
+# be, or lie inside, ~/zdt, ~/resume-builder-backend, ~/resume-builder-frontend, ~/cvotter-stack (symlinks resolved), nor be $HOME itself
 if (( ! ALLOW_LEGACY )); then
   for d in "$BASE_DIR" "$STACK_DIR" "$BACKEND_DIR" "$FRONTEND_DIR"; do
-    for legacy in "$HOME/resume-builder-backend" "$HOME/resume-builder-frontend" "$HOME/cvotter-stack" "$HOME"; do
-      [[ $d == "$(realpath -m "$legacy")" ]] && die "path $d is a legacy live path ($legacy); pick another --base-dir (or --allow-legacy-paths)"
+    rd=$(realpath -m "$d")
+    [[ $rd != "$(realpath -m "$HOME")" ]] || die "path $d is the home directory; pick another --base-dir (or --allow-legacy-paths)"
+    for legacy in "$HOME/zdt" "$HOME/resume-builder-backend" "$HOME/resume-builder-frontend" "$HOME/cvotter-stack"; do
+      rl=$(realpath -m "$legacy")
+      [[ $rd == "$rl" || $rd == "$rl"/* ]] && die "path $d is (or is inside) the legacy live location $legacy; pick another --base-dir (or --allow-legacy-paths)"
     done
-    [[ $d == "$(realpath -m "$HOME/cvotter-stack")"/* ]] && die "path $d is inside the legacy ~/cvotter-stack; pick another --base-dir"
   done
 fi
 # db/redis must never belong to the app project
@@ -165,9 +174,9 @@ install_managed() {
   local src=$1 dst=$2 mode=$3 sd=${4:-} bak
   if $sd test -f "$dst"; then
     if $sd cmp -s "$src" "$dst"; then log "unchanged: $dst"; return 0; fi
-    bak="$dst.bak-$(date +%Y%m%d-%H%M%S)"; run $sd cp -p "$dst" "$bak"; log "backup: $bak"
+    bak="$dst.bak-$(date +%Y%m%d-%H%M%S)"; run $sd cp -p "$dst" "$bak"; log "$( ((DRY)) && echo 'would back up' || echo backup): $bak"
   fi
-  run $sd install -m "$mode" "$src" "$dst"; log "installed: $dst"
+  run $sd install -m "$mode" "$src" "$dst"; log "$( ((DRY)) && echo 'would install' || echo installed): $dst"
 }
 
 # ---------------- packages ----------------
@@ -217,7 +226,7 @@ copy_secret_file() { # src dst label
     (( FORCE_ENV )) || die "$dst exists and differs from $src (use --force-env to replace it; nothing printed)"
     run cp -p "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
   fi
-  run install -m 600 "$src" "$dst"; log "copied $3 -> $dst (chmod 600)"
+  run install -m 600 "$src" "$dst"; log "$( ((DRY)) && echo 'would copy' || echo copied) $3 -> $dst (chmod 600)"
 }
 if has env; then
   run install -d -m 0700 "$STACK_DIR"
@@ -268,6 +277,8 @@ API_A_PORT=$API_A_PORT
 API_B_PORT=$API_B_PORT
 FE_A_PORT=$FE_A_PORT
 FE_B_PORT=$FE_B_PORT
+SSR_API_PORT=$SSR_PORT
+BACKEND_INTERNAL_URL=http://127.0.0.1:$SSR_PORT
 DB_HOST_PORT=$DB_HOST_PORT
 REDIS_HOST_PORT=$REDIS_HOST_PORT
 EOF
@@ -291,10 +302,11 @@ LIB=$BACKEND_DIR/deploy/stack/stack-lib.sh
 if [[ -f $LAYOUT && -f $LIB ]]; then
   # shellcheck source=stack-lib.sh
   . "$LIB"; rb_load_layout "$LAYOUT"
+  SSR_PORT=$SSR_API_PORT       # the layout file is the truth once it exists (later steps use its ports, not the options)
   dc() { "${RB_C[@]}" "$@"; }
 elif (( DRY )); then
   warn "layout/checkout not present yet (dry run): later steps are only listed"
-  for s in networks dirs chown geoip data build migrate up nginx tls check; do has $s && log "DRY-RUN step $s (needs $LAYOUT and $LIB)"; done
+  for s in networks dirs chown geoip data build migrate up nginx-ssr nginx tls check; do has $s && log "DRY-RUN step $s (needs $LAYOUT and $LIB)"; done
   exit 0
 else
   die "need $LAYOUT and $LIB (run the checkout + layout steps)"
@@ -404,6 +416,30 @@ install_site() { # template
   sudo systemctl reload nginx
   log "nginx site installed and reloaded ($SERVER_NAME)"
 }
+# nginx-ssr: ONE new file (/etc/nginx/conf.d/rb-ssr-api.conf): the loopback API listener for the frontends' SSR calls
+install_ssr_listener() {
+  local src=$NG/conf.d/rb-ssr-api.conf.template dst=/etc/nginx/conf.d/rb-ssr-api.conf rendered tmp backup=""
+  [[ -f $src ]] || die "$src not found (checkout the backend repo first)"
+  rendered=$(sed -e "s|__SSR_PORT__|$SSR_PORT|g" -e "s|__API_PRIMARY__|127.0.0.1:$API_A_PORT|g" -e "s|__API_BACKUP__|127.0.0.1:$API_B_PORT|g" "$src")
+  if sudo test -f "$dst"; then
+    if [[ $(sudo cat "$dst") == "$rendered" ]]; then log "nginx SSR listener unchanged: $dst"; return 0; fi
+    backup="$dst.bak-$(date +%Y%m%d-%H%M%S)"
+    log "$dst exists and differs: $( ((DRY)) && echo 'would back it up' || echo 'backing it up') as $backup"; run sudo cp -p "$dst" "$backup"
+  elif ss -ltn "sport = :$SSR_PORT" 2>/dev/null | grep -q LISTEN; then die "127.0.0.1:$SSR_PORT is already in use by another process; pick another --ssr-port"
+  fi
+  if (( DRY )); then log "DRY-RUN would install $dst (127.0.0.1:$SSR_PORT -> api 127.0.0.1:$API_A_PORT / $API_B_PORT, passive failover), nginx -t, systemctl reload nginx (nothing else in /etc/nginx changes)"; return 0; fi
+  mkdir -p "$STACK_DIR/run"; tmp=$STACK_DIR/run/rb-ssr-api.conf.tmp
+  printf '%s\n' "$rendered" > "$tmp"; sudo install -m 0644 "$tmp" "$dst"; rm -f "$tmp"
+  if ! sudo nginx -t; then
+    if [[ -n $backup ]]; then sudo cp -p "$backup" "$dst"; else sudo rm -f "$dst"; fi
+    die "nginx -t failed with the SSR listener; $( [[ -n $backup ]] && echo 'previous file restored' || echo 'new file removed'), nothing reloaded"
+  fi
+  sudo systemctl reload nginx
+  sleep 1
+  [[ $(curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$SSR_PORT/nginx-health" || true) == 200 ]] || die "SSR listener 127.0.0.1:$SSR_PORT does not answer after the reload"
+  log "nginx SSR listener installed and reloaded: 127.0.0.1:$SSR_PORT (/health via api: $(curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$SSR_PORT/health" || true))"
+}
+if has nginx-ssr || has nginx; then install_ssr_listener; fi
 CERT=/etc/letsencrypt/live/$DOMAIN/fullchain.pem
 if has nginx; then
   [[ -n $DOMAIN && "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "nginx step: no/invalid domain (--domain or DOMAIN in .env)"
@@ -437,10 +473,12 @@ if has check; then
     docker image inspect "$img:latest" >/dev/null 2>&1 && log "OK   image $img:latest $(docker image inspect -f '{{.Id}}' "$img:latest" | cut -c8-19)" || warn "image $img:latest missing (build step)"
   done
   log "db/redis: $DB_CONTAINER=$(rb_health "$DB_CONTAINER") $REDIS_CONTAINER=$(rb_health "$REDIS_CONTAINER")"
+  if rb_ssr_ready; then log "OK   SSR API listener $BACKEND_INTERNAL_URL/health -> 200"
+  else warn "SSR API listener $BACKEND_INTERNAL_URL not answering: install it before adopt.sh/fe-deploy: setup-server.sh --steps nginx-ssr"; fi
   for s in api api-b frontend frontend-b renderer office frontend-print; do
     c=$(rb_ctr "$s"); pj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$c" 2>/dev/null) || pj=-
     log "     $c: $(rb_health "$c") project=$pj$([[ $pj != "$RB_PROJECT" && $pj != - ]] && echo ' (not adopted yet: deploy/stack/adopt.sh)')"
   done
   (( ok )) && log "CHECK PASSED" || die "CHECK FAILED (see above)"
 fi
-log "done. Next: $BACKEND_DIR/deploy/stack/adopt.sh --layout $LAYOUT --dry-run all"
+log "done. Next (adopting a running server): setup-server.sh --steps nginx-ssr [--dry-run], then $BACKEND_DIR/deploy/stack/adopt.sh --layout $LAYOUT --dry-run all"
