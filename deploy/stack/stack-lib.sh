@@ -59,7 +59,7 @@ rb_data_fingerprint() {
   done
 }
 
-rb_health() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || echo missing; }
+rb_health() { local s; s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null) || s=missing; echo "$s"; }
 
 # rb_data_ready [seconds]: db + redis must be healthy (they are never started from the app stack; we only wait).
 rb_data_ready() {

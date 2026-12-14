@@ -70,8 +70,8 @@ port_of() { case $1 in api) echo "$API_A_PORT" ;; api-b) echo "$API_B_PORT" ;; f
 partner_of() { case $1 in api) echo api-b ;; api-b) echo api ;; frontend) echo frontend-b ;; frontend-b) echo frontend ;; esac; }
 url_of() { case $1 in api|api-b) echo "http://127.0.0.1:$(port_of "$1")/health" ;; *) echo "http://127.0.0.1:$(port_of "$1")/" ;; esac; }
 code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "$1" || true; }
-proj_of() { docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null || true; }
-img_of_ctr() { docker inspect -f '{{.Image}}' "$1" 2>/dev/null || true; }
+proj_of() { local p; p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null) || p=""; echo "$p"; }
+img_of_ctr() { local i; i=$(docker inspect -f '{{.Image}}' "$1" 2>/dev/null) || i=""; echo "$i"; }
 ip_on() { docker inspect -f "{{with index .NetworkSettings.Networks \"$2\"}}{{.IPAddress}}{{end}}" "$1" 2>/dev/null || true; }
 net_of() { case $1 in renderer|frontend-print) echo "$RENDER_NETWORK" ;; office) echo "$OFFICE_NETWORK" ;; esac; }
 avail_mb() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }

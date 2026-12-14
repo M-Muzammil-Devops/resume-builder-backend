@@ -361,7 +361,7 @@ fi
 # ---------------- migrate ----------------
 if has migrate; then
   rb_data_ready 120
-  run dc --profile tools run --rm --no-deps migrate
+  run dc --profile tools run --rm -T --no-deps migrate </dev/null
 fi
 
 # ---------------- up (fresh server only) ----------------
@@ -438,7 +438,7 @@ if has check; then
   done
   log "db/redis: $DB_CONTAINER=$(rb_health "$DB_CONTAINER") $REDIS_CONTAINER=$(rb_health "$REDIS_CONTAINER")"
   for s in api api-b frontend frontend-b renderer office frontend-print; do
-    c=$(rb_ctr "$s"); pj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$c" 2>/dev/null || echo -)
+    c=$(rb_ctr "$s"); pj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$c" 2>/dev/null) || pj=-
     log "     $c: $(rb_health "$c") project=$pj$([[ $pj != "$RB_PROJECT" && $pj != - ]] && echo ' (not adopted yet: deploy/stack/adopt.sh)')"
   done
   (( ok )) && log "CHECK PASSED" || die "CHECK FAILED (see above)"
