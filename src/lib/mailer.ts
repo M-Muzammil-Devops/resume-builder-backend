@@ -81,26 +81,42 @@ async function spfOf(domain: string): Promise<string | null> {
 }
 
 let verifyCache: { at: number; ok: boolean; error: string | null } | null = null;
+let verifyFlight: Promise<void> | null = null;
 
-/** SMTP login + sender-domain check for the admin System Health card. Cached 10 minutes; never exposes credentials. */
+/**
+ * SMTP login + sender-domain check for the admin System Health card. Cached 10 minutes; never exposes credentials.
+ * BUG-1931: an expired result is returned at once and re-checked in the background (one check at a time), so the
+ * admin Overview never waits on the SMTP round trip (up to 10 s). Only the very first check (or force) waits.
+ */
 export async function verifyMail(force = false): Promise<{ configured: boolean; ok: boolean; error: string | null; checkedAt: string | null; host: string | null }> {
   if (!env.smtpHost) return { configured: false, ok: false, error: "SMTP_HOST is not set", checkedAt: null, host: null };
-  if (force || !verifyCache || Date.now() - verifyCache.at > 10 * 60_000) {
-    try {
-      await Promise.race([
-        transportOf().verify(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("SMTP check timed out")), 10_000)),
-      ]);
-      const fromDomain = domainOf(addressOf(env.smtpFrom));
-      const spf = fromDomain && !GOOGLE_MAIL_DOMAINS.has(fromDomain) ? await spfOf(fromDomain) : null;
-      const issue = senderAuthIssue({ host: env.smtpHost, user: env.smtpUser, from: env.smtpFrom, spf });
-      verifyCache = { at: Date.now(), ok: !issue, error: issue };
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      verifyCache = { at: Date.now(), ok: false, error: raw.replace(/\S+@\S+/g, "***").slice(0, 160) };
-    }
+  if (force || !verifyCache) await checkMailOnce();
+  else if (Date.now() - verifyCache.at > 10 * 60_000) void checkMailOnce();
+  const result = verifyCache ?? { at: Date.now(), ok: false, error: "SMTP check failed" };
+  return { configured: true, ok: result.ok, error: result.error, checkedAt: new Date(result.at).toISOString(), host: env.smtpHost };
+}
+
+function checkMailOnce(): Promise<void> {
+  verifyFlight ??= checkMail().finally(() => {
+    verifyFlight = null;
+  });
+  return verifyFlight;
+}
+
+async function checkMail(): Promise<void> {
+  try {
+    await Promise.race([
+      transportOf().verify(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("SMTP check timed out")), 10_000)),
+    ]);
+    const fromDomain = domainOf(addressOf(env.smtpFrom));
+    const spf = fromDomain && !GOOGLE_MAIL_DOMAINS.has(fromDomain) ? await spfOf(fromDomain) : null;
+    const issue = senderAuthIssue({ host: env.smtpHost, user: env.smtpUser, from: env.smtpFrom, spf });
+    verifyCache = { at: Date.now(), ok: !issue, error: issue };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    verifyCache = { at: Date.now(), ok: false, error: raw.replace(/\S+@\S+/g, "***").slice(0, 160) };
   }
-  return { configured: true, ok: verifyCache.ok, error: verifyCache.error, checkedAt: new Date(verifyCache.at).toISOString(), host: env.smtpHost };
 }
 
 export async function sendMail(input: { to: string; subject: string; text: string; html?: string }): Promise<{
