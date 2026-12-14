@@ -246,10 +246,12 @@ fail() { # message
 # When an app ref has no repo Dockerfile yet (older than the repo-Dockerfile commit), Dockerfile + .dockerignore + docker/ are laid over
 # its archive from TOOLING_REF (default: HEAD of the repo this script lives in; --tooling-ref REF) and the build dir is named
 # build/backend-<app7>-t<tool7>. A ref that carries its own repo Dockerfile is built exactly as it is (build/backend-<app7>).
-declare -A PLAN_SHA=() PLAN_TOOL=() PLAN_DIR=() EXPORTED=()
+declare -A PLAN_SHA=() PLAN_TOOL=() PLAN_DIR=() EXPORTED=() PLAN_FROM_BE=()
+PRINT_FROM_FE=""
 TOOL_SHA=""
 is_repo_tree() { # sha -> has the multi-stage Dockerfile + helpers
-  git -C "$BACKEND_REPO" show "$1:Dockerfile" 2>/dev/null | grep -qE '^FROM .* AS renderer( |$)' \
+  local df; df=$(git -C "$BACKEND_REPO" show "$1:Dockerfile" 2>/dev/null || true)   # captured: no grep -q on a pipe (SIGPIPE + pipefail)
+  grep -qE '^FROM .* AS renderer( |$)' <<<"$df" \
     && git -C "$BACKEND_REPO" cat-file -e "$1:docker/renderer-entrypoint.sh" 2>/dev/null
 }
 live_sha() { # service (renderer|office) -> full sha from the running container's version.json
@@ -274,6 +276,7 @@ plan_backend() { # services (api migrate renderer office): fills PLAN_*, exports
         esac ;;
       *) ref=$BE_REF; why="BE_REF from $SRC_BE" ;;
     esac
+    [[ $ref == "$BE_REF" && $why == *BE_REF* ]] && PLAN_FROM_BE[$svc]=1
     sha=$(git -C "$BACKEND_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "$BACKEND_REPO: ref '$ref' ($svc) not found"
     tool=""
     if ! is_repo_tree "$sha"; then
@@ -317,7 +320,7 @@ df = b.get("dockerfile") or "Dockerfile"
 print(ctx + "\t" + (df if os.path.isabs(df) else os.path.join(ctx, df)))' "$1" 2>/dev/null || true
 }
 check_build_inputs() { # services (api migrate renderer office); needs plan_backend first
-  local svc ctx df want src
+  local svc ctx df want src dfc
   for svc in "$@"; do
     want=${PLAN_DIR[$svc]}; src=${PLAN_TOOL[$svc]:-${PLAN_SHA[$svc]}}
     IFS=$'\t' read -r ctx df <<<"$(compose_build_of "$svc")" || true
@@ -326,7 +329,8 @@ check_build_inputs() { # services (api migrate renderer office); needs plan_back
     if [[ $df != "$want/Dockerfile" || $ctx != "$want" ]]; then
       fail "compose builds $svc from $df, expected $want/Dockerfile: this compose file is not the repo-Dockerfile one with per-service build dirs (use deploy/stack/docker-compose.yml)"; continue
     fi
-    git -C "$BACKEND_REPO" show "$src:Dockerfile" 2>/dev/null | grep -qE "^FROM .* AS $svc( |$)" || { fail "Dockerfile @ ${src:0:7} has no stage '$svc'"; continue; }
+    dfc=$(git -C "$BACKEND_REPO" show "$src:Dockerfile" 2>/dev/null || true)
+    grep -qE "^FROM .* AS $svc( |$)" <<<"$dfc" || { fail "Dockerfile @ ${src:0:7} has no stage '$svc'"; continue; }
     case $svc in
       renderer) git -C "$BACKEND_REPO" cat-file -e "$src:docker/renderer-entrypoint.sh" 2>/dev/null || fail "docker/renderer-entrypoint.sh missing @ ${src:0:7}" ;;
       office)   { git -C "$BACKEND_REPO" cat-file -e "$src:docker/rb-soffice.sh" && git -C "$BACKEND_REPO" cat-file -e "$src:docker/fontconfig-urdu.conf"; } 2>/dev/null \
@@ -348,10 +352,20 @@ preflight_build() { # service names
   build_list "$@"
   if [[ " ${BUILD_LIST[*]} " == *" frontend-print "* ]]; then plan_print; fi
   if (( ${#BACKEND_LIST[@]} )); then plan_backend "${BACKEND_LIST[@]}"; check_build_inputs "${BACKEND_LIST[@]}"; fi
-  if [[ " ${BACKEND_LIST[*]} " == *" api "* && $BE_REF != staging && $SRC_BE != env* && $SRC_BE != flag* ]]; then
-    warn "!!! api/migrate would be built from '$BE_REF' (${PLAN_SHA[api]:0:7}), NOT staging. It came from the $SRC_BE, not from BE_REF/--be-ref."
-    warn "!!! Wrong checkout? Live deploys run from the staging checkout. To mean it, set BE_REF=$BE_REF (or --be-ref $BE_REF)."
-    confirm_or_die "build api/migrate from $BE_REF"
+  # any service whose ref came ONLY from a checked-out branch that is not staging (api/migrate, followed renderer/office, print)
+  local acc=() bacc=() s
+  if [[ $BE_REF != staging && $SRC_BE == checked-out* ]]; then
+    for s in "${BACKEND_LIST[@]}"; do if [[ -n ${PLAN_FROM_BE[$s]:-} ]]; then bacc+=("$s"); fi; done
+  fi
+  if (( ${#bacc[@]} )); then
+    warn "!!! ${bacc[*]} would be built from '$BE_REF', NOT staging. It came from the $SRC_BE, not from BE_REF/--be-ref."; acc+=("${bacc[@]}")
+  fi
+  if [[ -n $PRINT_FROM_FE && $FE_REF != staging && $SRC_FE == checked-out* ]]; then
+    warn "!!! frontend-print would be built from '$FE_REF', NOT staging. It came from the $SRC_FE, not from FE_REF/--fe-ref/--print-ref."; acc+=(frontend-print)
+  fi
+  if (( ${#acc[@]} )); then
+    warn "!!! Wrong checkout? Live deploys run from the staging checkouts. To mean it, set the ref explicitly (BE_REF/--be-ref, FE_REF/--fe-ref, --renderer-ref/--office-ref/--print-ref)."
+    confirm_or_die "build ${acc[*]} from non-staging refs"
   fi
 }
 # Real runs: type "yes" (or pass --yes); --dry-run only reports.
@@ -375,6 +389,7 @@ plan_print() {
   local sha
   sha=$(git -C "$FRONTEND_REPO" rev-parse --verify --quiet "$v^{commit}") || die "$FRONTEND_REPO: print ref '$v' not found"
   PRINT_BUILD_REF=$v
+  [[ $v == "$FE_REF" && $why == *FE_REF* ]] && PRINT_FROM_FE=1
   log "plan frontend-print: ref $(short_ref "$v") = ${sha:0:7} [$why]"
 }
 
@@ -396,24 +411,43 @@ do_build() { # service names (preflight_build ran already)
 # --- rollback: one consistent tag for every selected service ---
 main_image() { case $1 in api) echo resume-builder-api ;; renderer) echo resume-builder-renderer ;; office) echo resume-builder-office ;; print) echo resume-builder-frontend-print ;; esac; }
 # OS base of an image from its layer history: debian codename (trixie, bookworm, ...) or alpine-<version>; empty if unknown
-os_of() { docker history --no-trunc --format '{{.CreatedBy}}' "$1" 2>/dev/null | grep -oE "out/ '[a-z]+'|alpine-minirootfs-[0-9]+[.][0-9]+" | head -1 | tr -d "'" | sed 's#^out/ ##' || true; }
+os_of() { local h; h=$(docker history --no-trunc --format '{{.CreatedBy}}' "$1" 2>/dev/null || true); grep -m1 -oE "out/ '[a-z]+'|alpine-minirootfs-[0-9]+[.][0-9]+" <<<"$h" | sed -n "1{s/'//g;s#^out/ ##;p}" || true; }
 img_desc() { docker image inspect -f '{{.Id}} {{.Created}}' "$1" 2>/dev/null | awk '{print substr($1,8,12), "created", substr($2,1,16) "Z"}'; }
 # Sets RB_TAG to the first candidate (prev, then keep-rollback-* newest name first) present for ALL services with the running OS base.
+# Sets RB_TAG. Order: :prev first (the image the last deploy replaced), then keep-rollback-* tags present on ALL selected services,
+# newest IMAGE first (by the oldest .Created among the services' images for that tag; tie: tag name). Skips tags whose OS base differs.
+os_differs() { local a b; a=$(os_of "$1"); b=$(os_of "$2"); [[ -n $a && -n $b && $a != "$b" ]]; }   # unknown OS never blocks
+created_of() { docker image inspect -f '{{.Created}}' "$1" 2>/dev/null || true; }
 choose_rollback_tag() { # services...
-  local t s img cur ok cands
+  local t s img cur ok c oldest lines=()
   RB_TAG=""
-  cands="prev $(for s in "$@"; do docker images --format '{{.Tag}}' "$(main_image "$s")" 2>/dev/null; done | { grep -E '^keep-rollback-' || true; } | sort -u -r | tr '\n' ' ')"
-  for t in $cands; do
+  for t in $(for s in "$@"; do docker images --format '{{.Tag}}' "$(main_image "$s")" 2>/dev/null; done | { grep -E '^keep-rollback-' || true; } | sort -u); do
+    oldest=""
+    for s in "$@"; do
+      c=$(created_of "$(main_image "$s"):$t")
+      if [[ -z $c ]]; then oldest=""; log "rollback candidate :$t: not on all selected services ($s has none)"; break; fi
+      [[ -z $oldest || $c < "$oldest" ]] && oldest=$c
+    done
+    [[ -n $oldest ]] && lines+=("$oldest $t")
+  done
+  local cands=(prev)
+  while read -r c t; do [[ -n $t ]] && cands+=("$t"); done < <(printf '%s\n' "${lines[@]}" | sort -r -k1,1 -k2,2)
+  log "rollback candidates in order: ${cands[*]} (:prev first, then keep-rollback-* by image creation time, newest first)"
+  for t in "${cands[@]}"; do
     ok=1
     for s in "$@"; do
       img=$(main_image "$s")
       if [[ -z $(id_of "$img:$t") ]]; then ok=0; break; fi
       cur=$(running_image "$s"); [[ -n $cur ]] || cur=$img:latest
-      if [[ $(os_of "$img:$t") != "$(os_of "$cur")" ]]; then
+      if os_differs "$img:$t" "$cur"; then
         warn "candidate :$t skipped: $img:$t is on '$(os_of "$img:$t")', the running $s on '$(os_of "$cur")' (name it with --to to force)"; ok=0; break
       fi
     done
-    if (( ok )); then RB_TAG=$t; return 0; fi
+    if (( ok )); then
+      RB_TAG=$t
+      log "rollback choice: :$t ($([[ $t == prev ]] && echo "the image the last deploy replaced" || echo "newest keep-rollback-* image present on all of $* with the running OS base"))"
+      return 0
+    fi
   done
   return 0
 }
@@ -514,10 +548,18 @@ case $MODE in
   rollback) RB=()
             if [[ -n $ROLLBACK_TAG ]]; then
               RB_TAG=$ROLLBACK_TAG
+              RISK=0
               for s in "${SVCS[@]}"; do
-                if [[ -n $(id_of "$(main_image "$s"):$RB_TAG") ]]; then RB+=("$s")
-                else warn "!!! $s has no :$RB_TAG: $s is NOT rolled back and keeps its current image (versions will be MIXED)"; fi
+                img=$(main_image "$s")
+                if [[ -n $(id_of "$img:$RB_TAG") ]]; then
+                  RB+=("$s")
+                  cur=$(running_image "$s"); [[ -n $cur ]] || cur=$img:latest
+                  if os_differs "$img:$RB_TAG" "$cur"; then
+                    warn "!!! $img:$RB_TAG is on '$(os_of "$img:$RB_TAG")' but the running $s is on '$(os_of "$cur")': a different OS base"; RISK=1
+                  fi
+                else warn "!!! $s has no :$RB_TAG: $s is NOT rolled back and keeps its current image (versions will be MIXED)"; RISK=1; fi
               done
+              if (( RISK && ${#RB[@]} )); then confirm_or_die "roll back ${RB[*]} to :$RB_TAG despite the warnings above"; fi
             else
               choose_rollback_tag "${SVCS[@]}"
               if [[ -z $RB_TAG ]]; then
