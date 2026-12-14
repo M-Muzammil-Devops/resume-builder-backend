@@ -28,13 +28,18 @@ What the script creates (and the only things the deploy scripts need): project `
 
 Updates afterwards (nothing else to configure; no `stageD.vars` needed):
 
+    git -C ~/resume-builder-backend pull; git -C ~/resume-builder-frontend pull   # the scripts never pull: fetch new commits first
     ~/resume-builder-backend/be-deploy.sh --dry-run all            # preview: same checks as a real run, changes nothing
     ~/resume-builder-backend/be-deploy.sh all                      # build + roll api / print / renderer / office
     ~/resume-builder-backend/be-deploy.sh --rollback all           # :prev (or newest keep-rollback-*) -> :latest; services without one are skipped
     ~/resume-builder-frontend/fe-deploy.sh --dry-run               # preview of the whole frontend flow
     ~/resume-builder-frontend/fe-deploy.sh                         # build + roll fe-a, then fe-b
 
-Which app version each backend service is built from: `api` and `migrate` at `BE_REF` (default `staging`); `renderer` and `office` stay at the
+Refs: `be-deploy.sh` builds a git archive of `BE_REF` / `FE_REF`, which default to the branch checked out in each repo (so a server set up
+with `setup-server.sh --branch X` deploys `X`); set `BE_REF=` / `FE_REF=` to deploy another ref. `fe-deploy.sh` builds the frontend working tree.
+Cleanup never removes `keep-*` or `slim-*` tags, nor any image a container uses.
+
+Which app version each backend service is built from: `api` and `migrate` at `BE_REF` (default: the checked-out branch); `renderer` and `office` stay at the
 sha their running container reports in `/app/dist/version.json` (a plain run never moves them). `--renderer-ref REF`, `--office-ref REF` or
 `--follow-ref` (both follow `BE_REF`) change that. The Dockerfile is always the repo's own; an app ref older than the repo-Dockerfile commit
 gets `Dockerfile`, `.dockerignore` and `docker/` laid over its git archive from `--tooling-ref` (default: the checkout the script runs from).

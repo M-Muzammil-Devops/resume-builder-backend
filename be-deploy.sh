@@ -25,10 +25,11 @@
 #               the pre-flight checks (Dockerfile + helpers) run for real, exit code 1 when one of them fails
 #   --b-only    api: only (re)create api-b (stage A / canary), never touches api A
 # Source: a FRESH git archive of the live checkouts (committed state, never the working tree):
+#           (refs default to the branch checked out in each repo; nothing is pulled: git pull first)
 #           backend  ~/resume-builder-backend  -> ~/cvotter-stack/build/backend-<sha7>[-t<tool7>], PER SERVICE (see "which app
-#                    version" below): api+migrate at BE_REF (default staging); renderer and office stay at the sha their running
+#                    version" below): api+migrate at BE_REF (default: the checked-out branch); renderer and office stay at the sha their running
 #                    container reports in /app/dist/version.json unless --renderer-ref/--office-ref/--follow-ref says otherwise
-#           print    ~/resume-builder-frontend  ref FE_REF (default staging) -> ~/cvotter-stack/build/frontend-<sha7>
+#           print    ~/resume-builder-frontend  ref FE_REF (default: the checked-out branch) -> ~/cvotter-stack/build/frontend-<sha7>
 #         The Dockerfile is always the repo's own ./Dockerfile of the build tree (never a copy kept in ~/cvotter-stack).
 #         An existing build/<name> dir is reused (a sha never changes). Nothing is ever deleted.
 #         BE_GIT_SHA[_RENDERER|_OFFICE] / FE_PRINT_GIT_SHA (/version, version.json) are set from those shas.
@@ -47,8 +48,8 @@
 set -euo pipefail
 
 PRINT_MODE=${PRINT_MODE:-http}        # http (preferred) | netns (fallback: docker-compose.print-netns.yml)
-BE_REF=${BE_REF:-staging}
-FE_REF=${FE_REF:-staging}
+BE_REF=${BE_REF:-}                    # default: the branch checked out in the backend repo (staging on the live server)
+FE_REF=${FE_REF:-}                    # default: the branch checked out in the frontend repo
 RENDERER_REF=${RENDERER_REF:-live}    # live (keep the running sha) | follow (= BE_REF) | any ref/sha
 OFFICE_REF=${OFFICE_REF:-live}
 TOOLING_REF=${TOOLING_REF:-}          # Dockerfile/.dockerignore/docker/ source for app refs older than the repo Dockerfile
@@ -80,6 +81,11 @@ fi
 BE_GIT_SHA=${BE_GIT_SHA:-}; FE_PRINT_GIT_SHA=${FE_PRINT_GIT_SHA:-}
 export STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR BACKEND_DIR FRONTEND_PRINT_DIR BE_GIT_SHA FE_PRINT_GIT_SHA
 FRONTEND_REPO=$FRONTEND_DIR
+# Refs default to the checked-out branch (works with setup-server.sh --branch X); detached HEAD -> HEAD. Nothing is pulled:
+# run "git -C <repo> pull" first to deploy new commits.
+cur_ref() { git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || echo HEAD; }
+[[ -n $BE_REF ]] || BE_REF=$(cur_ref "$BACKEND_REPO")
+[[ -n $FE_REF ]] || FE_REF=$(cur_ref "$FRONTEND_REPO")
 BUILD_ROOT=$STACK_DIR/build
 case $PRINT_MODE in
   http) ;;
@@ -215,7 +221,7 @@ fail() { # message
 # --- which app version and which Dockerfile each service is built from -----------------------------------------------
 # The Dockerfile is ALWAYS the repo's own (./Dockerfile of the build tree: stages api, migrate, renderer, office; helpers in ./docker).
 # Build tree of a service = git archive of its app ref. Refs per service:
-#   api, migrate  BE_REF (default staging)
+#   api, migrate  BE_REF (default: the checked-out branch)
 #   renderer      RENDERER_REF: live (default) = the sha in the running be-renderer's /app/dist/version.json, so a plain run never
 #                 moves it; follow = BE_REF; or any ref/sha (--renderer-ref REF)
 #   office        OFFICE_REF: same (--office-ref REF); --follow-ref = both renderer and office follow BE_REF
@@ -413,8 +419,8 @@ cleanup() { # dry
   for c in $(docker ps -aq); do KEEP[$(docker inspect -f '{{.Image}}' "$c")]=1; done
   for img in resume-builder-api resume-builder-migrate resume-builder-renderer resume-builder-office resume-builder-frontend-print; do
     for t in latest prev rollback-1 rollback-2 font; do i=$(id_of "$img:$t"); [[ -n $i ]] && KEEP[$i]=1; done
-    # manual rollback tags (bookworm*, trixie-pre-*, fonts*, keep-*) are never deleted
-    for t in $(docker images --format '{{.Tag}}' "$img" | grep -E '^(bookworm|trixie-pre-|fonts|keep-)' || true); do i=$(id_of "$img:$t"); [[ -n $i ]] && KEEP[$i]=1; done
+    # manual/pinned tags (bookworm*, trixie-pre-*, fonts*, keep-*, slim-*) are never deleted; nor is any image a container uses
+    for t in $(docker images --format '{{.Tag}}' "$img" | grep -E '^(bookworm|trixie-pre-|fonts|keep-|slim-)' || true); do i=$(id_of "$img:$t"); [[ -n $i ]] && KEEP[$i]=1; done
     for i in $(docker images --no-trunc -q "$img" | sort -u); do
       [[ -n ${KEEP[$i]+x} ]] && continue
       tags=$(docker image inspect -f '{{join .RepoTags " "}}' "$i" 2>/dev/null || true); n=$((n+1))
