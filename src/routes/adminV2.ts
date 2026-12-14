@@ -257,29 +257,28 @@ async function memInfo() {
 }
 
 async function health() {
-  const started = Date.now();
-  let dbOk = false;
-  let dbMs: number | null = null;
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    dbOk = true;
-    dbMs = Date.now() - started;
-  } catch {
-    dbOk = false;
-  }
-  const redisMs = await redisPing();
+  // BUG-1931: the checks are independent, so run them side by side (was one after another).
+  const dbCheck = async () => {
+    const started = Date.now();
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      return { dbOk: true, dbMs: Date.now() - started as number | null };
+    } catch {
+      return { dbOk: false, dbMs: null as number | null };
+    }
+  };
+  const diskCheck = async (): Promise<{ total: number; used: number; pct: number } | null> => {
+    try {
+      const st = await fs.statfs("/");
+      const total = st.blocks * st.bsize;
+      const free = st.bavail * st.bsize;
+      return { total, used: total - free, pct: total ? (total - free) / total : 0 };
+    } catch {
+      return null;
+    }
+  };
+  const [{ dbOk, dbMs }, redisMs, disk, mem, smtp] = await Promise.all([dbCheck(), redisPing(), diskCheck(), memInfo(), verifyMail()]);
   const redis = redisStatus();
-  let disk: { total: number; used: number; pct: number } | null = null;
-  try {
-    const st = await fs.statfs("/");
-    const total = st.blocks * st.bsize;
-    const free = st.bavail * st.bsize;
-    disk = { total, used: total - free, pct: total ? (total - free) / total : 0 };
-  } catch {
-    disk = null;
-  }
-  const mem = await memInfo();
-  const smtp = await verifyMail();
   const MB = 1024 * 1024;
   const GB = 1024 * MB;
   const level = (pct: number) => (pct >= 0.9 ? "down" : pct >= 0.75 ? "warn" : "ok");
@@ -392,8 +391,16 @@ export async function adminV2Routes(app: FastifyInstance) {
     }
     // Total users is all-time and must match on every range: read it fresh (cheap indexed count),
     // never from a range's 60 s cache.
-    const totalUsers = await prisma.user.count({ where: { role: "user", status: { not: "DELETED" } } }).catch(() => null);
+    // BUG-1930: the same for the Resumes card. It counts the same rows as PDF & Templates › Resumes & PDFs
+    // (every resume, no filter), but a cached total could lag behind resumes created or deleted in the
+    // last minute (Overview 36 vs list 32). Both resume counts are read fresh, in parallel with users.
+    const [totalUsers, resumesTotal, resumesPeriod] = await Promise.all([
+      prisma.user.count({ where: { role: "user", status: { not: "DELETED" } } }).catch(() => null),
+      prisma.resume.count().catch(() => null),
+      prisma.resume.count({ where: { createdAt: { gte: new Date(payload.since) } } }).catch(() => null),
+    ]);
     if (totalUsers != null) payload = { ...payload, kpis: { ...payload.kpis, totalUsers } };
+    if (resumesTotal != null && resumesPeriod != null) payload = { ...payload, kpis: { ...payload.kpis, resumesCount: { total: resumesTotal, period: resumesPeriod } } };
     return payload;
   });
 

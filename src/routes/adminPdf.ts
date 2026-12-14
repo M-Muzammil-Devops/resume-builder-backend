@@ -166,11 +166,15 @@ export async function adminPdfRoutes(app: FastifyInstance) {
       prisma.resume.count({ where: fullWhere }),
     ]);
     const ids = rows.map((r) => r.id);
-    const exportStats = ids.length
-      ? await prisma.exportEvent.groupBy({ by: ["resumeId"], where: { resumeId: { in: ids } }, _count: { _all: true }, _max: { createdAt: true } })
-      : [];
+    // BUG-1931: export stats and the template catalog do not depend on each other; fetch them together.
+    const [exportStats, catalogRows] = await Promise.all([
+      ids.length
+        ? prisma.exportEvent.groupBy({ by: ["resumeId"], where: { resumeId: { in: ids } }, _count: { _all: true }, _max: { createdAt: true } })
+        : Promise.resolve([]),
+      builtinCatalog(),
+    ]);
     const statsById = new Map(exportStats.map((s) => [s.resumeId, s]));
-    const catalog = new Map((await builtinCatalog()).map((t) => [t.id, t.name]));
+    const catalog = new Map(catalogRows.map((t) => [t.id, t.name]));
     return {
       total,
       take,
