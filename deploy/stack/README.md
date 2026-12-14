@@ -46,7 +46,11 @@ deploy/stack/
 ## SSR API listener (nginx, loopback only)
 The frontends call the API from the server (API_INTERNAL_URL = BACKEND_INTERNAL_URL in layout.env). Pinned to api A that call fails for ~7 s every time api A is replaced. So the frontends use `http://127.0.0.1:4090` (SSR_API_PORT): a loopback-only nginx listener that balances api A / api-b with passive failover (max_fails=1 fail_timeout=5s, a refused or failed connection is retried on the other replica at once). It is ONE new file, nginx/conf.d/rb-ssr-api.conf.template, installed as /etc/nginx/conf.d/rb-ssr-api.conf by `setup-server.sh --steps nginx-ssr` (nginx -t, then reload, previous state restored when nginx -t fails; no other nginx file changes). adopt.sh refuses to adopt a frontend while the listener does not answer, fe-deploy.sh refuses to roll frontends without it.
 
-## Adopting the live server (one-time)
+## Adopting the live server (one-time) - DONE 2026-12-14, kept as a record
+The live server was adopted on 2026-12-14 (QA run27 GO). The source paths below (~/resume-builder-backend/.env, ~/cvotter-stack/services.env,
+~/resume-builder-backend/data/geoip) were deleted in the post-cutover cleanup; their copies now live in ~/cvotter-prod/stack/.env,
+~/cvotter-prod/stack/services.env and ~/cvotter-prod/data/geoip. Do not re-run these steps on the live server; a NEW server uses
+`setup-server.sh --fresh` (see --help), or `--adopt` with --env-from/--services-env-from pointing at your own private copies.
 Use the same options in every setup-server.sh call. **Run adopt.sh inside tmux/screen** (or `nohup ... &`): a dropped SSH session must not interrupt it (it would still restore, see Journal).
 ```
 B=~/cvotter-prod
@@ -74,12 +78,13 @@ adopt.sh writes the phase of the service in flight to <base>/stack/run/adopt-sta
 - `adopt.sh --status` prints the journal and lists every service container that is missing, not running, or has a *-reverting-* leftover (exit 1). `--recover` resolves the journal and then does the same check: it exits 1 (never "DONE") while a problem remains. be-deploy.sh and fe-deploy.sh refuse to run while an adoption or restore is unresolved (any journal phase except done).
 - The pid-file lock (run/adopt.pid) is never held by a dead process.
 
-After adoption nothing reads ~/cvotter-stack, ~/resume-builder-backend or ~/resume-builder-frontend at runtime. Before deleting them: remove the stopped *-pre-adopt-* containers (they bind-mount the old fonts path), and note that rb-db-postgres/rb-redis keep their old compose labels (no mounts from the old paths; replacing them with docker-compose.data.yml is a separate approved step).
+After adoption nothing reads ~/cvotter-stack, ~/resume-builder-backend or ~/resume-builder-frontend at runtime (on the live server they were deleted on 2026-12-14, backups in ~/backups). Before deleting them: remove the stopped *-pre-adopt-* containers (they bind-mount the old fonts path), and note that rb-db-postgres/rb-redis keep their old compose labels (no mounts from the old paths; replacing them with docker-compose.data.yml is a separate approved step).
 
 ## Deploys after adoption
 - backend: `<base>/backend/be-deploy.sh [--dry-run] [--no-cleanup] <api|print|renderer|office|all>` (git pull first; layout "stack" detected from <base>/stack/layout.env)
 - frontend: `<base>/frontend/fe-deploy.sh [--dry-run] [--no-cleanup]`
 - Rollback: `be-deploy.sh --rollback [--to TAG] all` / `fe-deploy.sh --rollback` (keep-rollback-* tags, e.g. keep-rollback-pre-cutover-20261214).
+- Rollback always means the keep-rollback-* image tags (plus :prev) via `be-deploy.sh --rollback` / `fe-deploy.sh --rollback`; it is NOT the old rb-slim compose (removed with deploy/stack/legacy/).
 - --no-cleanup skips the post-deploy image cleanup and buildx prune (tests on a shared host).
 
 be-deploy.sh builds api+migrate at BE_REF (checked-out branch), renderer/office at the sha their running container reports and frontend-print at the sha fe-print reports, unless --renderer-ref/--office-ref/--print-ref/--follow-ref. The Dockerfile is always the repo's own. Neither script pulls: run git pull first.

@@ -1,9 +1,9 @@
 #!/bin/bash
 # =============================================================================
 # be-deploy.sh - build + roll the SLIM backend services (live since Stage D, 2026-12-13)
-# Location: ~/resume-builder-backend/be-deploy.sh (committed in the backend repo). The images are built from the repo's own ./Dockerfile
-# (targets api, migrate, renderer, office; helper files in ./docker). Compose/nginx/env files stay in ~/cvotter-stack.
-# Modeled on ~/resume-builder-frontend/fe-deploy.sh. Services:
+# Location: <base>/backend/be-deploy.sh (live server: <base> = ~/cvotter-prod; committed in the backend repo). The images are built
+# from the repo's own ./Dockerfile (targets api, migrate, renderer, office; helper files in ./docker). Compose: deploy/stack/docker-compose.yml;
+# env + layout: <base>/stack (.env, services.env, layout.env). Modeled on <base>/frontend/fe-deploy.sh. Services:
 #   api       api-b (127.0.0.1:4001, nginx backup) first, then api (127.0.0.1:4000) while B serves.
 #             Runs the one-off "migrate" image before rolling (unless --skip-migrate / --rollback).
 #   print     frontend-print (private print view, frontend feat/slim-backend >= 8ea5eca, PRINT_ALLOW_HTTP_ORIGIN=1)
@@ -15,7 +15,7 @@
 #   all       print, renderer, office, then api.
 #
 # Usage:
-#   ~/resume-builder-backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] [--renderer-ref REF] [--office-ref REF]
+#   <base>/backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] [--renderer-ref REF] [--office-ref REF]
 #                                         [--print-ref REF] [--follow-ref] [--tooling-ref REF] [--be-ref REF] [--fe-ref REF]
 #                                         [--yes] <api|print|renderer|office|all>
 #                the plan prints every service's ref, sha and where it came from; when api would be built from a ref other than
@@ -23,23 +23,23 @@
 #                run asks you to type yes (or needs --yes)
 #                print (fe-print) stays at the sha the running fe-print reports (/app/public/version.json) unless --print-ref REF;
 #                --follow-ref = renderer, office AND print follow BE_REF / FE_REF
-#   ~/resume-builder-backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag one CONSISTENT rollback
+#   <base>/backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag one CONSISTENT rollback
 #                point -> :latest and roll (no build). Without --to: the first of :prev, then keep-rollback-* (newest name first) that
 #                exists for EVERY selected service and has the same OS base (debian codename / alpine) as the running image; if none
 #                exists the rollback is REFUSED (exit 1, also in --dry-run) and the available tags are listed. --to TAG uses exactly
 #                that tag (any base); services without it are NOT rolled (loud warning).
-#   ~/resume-builder-backend/be-deploy.sh --cleanup-only [--dry-run]
+#   <base>/backend/be-deploy.sh --cleanup-only [--dry-run]
 #   --no-cleanup  with any deploy: skip the post-deploy image cleanup and buildx prune (tests on a shared host)
 #   --dry-run   with any mode: print every command it WOULD run (git archive, docker tag/build/up, migrate) and change nothing;
 #               the pre-flight checks (Dockerfile + helpers) run for real, exit code 1 when one of them fails
 #   --b-only    api: only (re)create api-b (stage A / canary), never touches api A
 # Source: a FRESH git archive of the live checkouts (committed state, never the working tree):
 #           (refs default to the branch checked out in each repo; nothing is pulled: git pull first)
-#           backend  ~/resume-builder-backend  -> ~/cvotter-stack/build/backend-<sha7>[-t<tool7>], PER SERVICE (see "which app
+#           backend  <base>/backend  -> <base>/stack/build/backend-<sha7>[-t<tool7>], PER SERVICE (see "which app
 #                    version" below): api+migrate at BE_REF (default: the checked-out branch); renderer and office stay at the sha their running
 #                    container reports in /app/dist/version.json unless --renderer-ref/--office-ref/--follow-ref says otherwise
-#           print    ~/resume-builder-frontend  ref FE_REF (default: the checked-out branch) -> ~/cvotter-stack/build/frontend-<sha7>
-#         The Dockerfile is always the repo's own ./Dockerfile of the build tree (never a copy kept in ~/cvotter-stack).
+#           print    <base>/frontend  ref FE_REF (default: the checked-out branch) -> <base>/stack/build/frontend-<sha7>
+#         The Dockerfile is always the repo's own ./Dockerfile of the build tree (never a copy kept in <base>/stack).
 #         An existing build/<name> dir is reused (a sha never changes). Nothing is ever deleted.
 #         BE_GIT_SHA[_RENDERER|_OFFICE] / FE_PRINT_GIT_SHA (/version, version.json) are set from those shas.
 # Layout: always the repo layout written by deploy/stack/setup-server.sh: <base>/stack/layout.env (<base> = the folder above
