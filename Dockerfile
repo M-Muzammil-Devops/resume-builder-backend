@@ -143,7 +143,6 @@ COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
 COPY prisma ./prisma
 COPY src ./src
 RUN node /tmp/prune-modules.cjs node_modules --entry prisma/seed.ts --keep prisma tsx @prisma/client --bin prisma --bin tsx \
-\
  && cd node_modules \
  && for db in cockroachdb mysql sqlserver sqlite; do rm -f @prisma/client/runtime/query_engine_bg.$db.* @prisma/client/runtime/query_compiler_bg.$db.*; done \
  && find . -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -iname '*.md' \) -delete \
