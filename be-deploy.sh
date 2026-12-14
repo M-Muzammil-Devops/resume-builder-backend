@@ -29,6 +29,7 @@
 #                exists the rollback is REFUSED (exit 1, also in --dry-run) and the available tags are listed. --to TAG uses exactly
 #                that tag (any base); services without it are NOT rolled (loud warning).
 #   ~/resume-builder-backend/be-deploy.sh --cleanup-only [--dry-run]
+#   --no-cleanup  with any deploy: skip the post-deploy image cleanup and buildx prune (tests on a shared host)
 #   --dry-run   with any mode: print every command it WOULD run (git archive, docker tag/build/up, migrate) and change nothing;
 #               the pre-flight checks (Dockerfile + helpers) run for real, exit code 1 when one of them fails
 #   --b-only    api: only (re)create api-b (stage A / canary), never touches api A
@@ -118,6 +119,7 @@ log()  { echo "[$(TZ=Asia/Karachi date '+%F %T PKT')] $*"; }
 die()  { log "ERROR: $*"; exit 1; }
 warn() { log "WARNING: $*"; }
 
+NO_CLEANUP=${NO_CLEANUP:-0}   # --no-cleanup: skip the post-deploy image cleanup + buildx prune (sandbox/test runs on a shared host)
 MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""; ROLLBACK_TAG=""; DRYFAIL=0; YES=0
 while (( $# )); do
   a=$1; shift
@@ -125,6 +127,7 @@ while (( $# )); do
     --no-build) MODE=nobuild ;;
     --rollback) MODE=rollback ;;
     --cleanup-only) MODE=cleanup ;;
+    --no-cleanup) NO_CLEANUP=1 ;;
     --dry-run) DRY=1 ;;
     --skip-migrate) SKIP_MIGRATE=1 ;;
     --b-only) B_ONLY=1 ;;
@@ -167,6 +170,9 @@ url_safe_check() {
 
 LOCK=/tmp/be-deploy.lock; if [[ $LAYOUT == stack ]]; then mkdir -p "$STACK_DIR/run"; LOCK=$STACK_DIR/run/be-deploy.lock; fi
 if (( DRY == 0 )); then exec 9>"$LOCK"; flock -n 9 || die "another be-deploy.sh is already running"; fi
+if [[ $LAYOUT == stack ]] && (( DRY == 0 )); then
+  pending=$(rb_adopt_pending); [[ -z $pending ]] || die "an adoption was interrupted ($pending): run deploy/stack/adopt.sh --layout $RB_LAYOUT --recover first"
+fi
 
 run() { if (( DRY )); then log "DRY-RUN would run: $*"; else "$@"; fi; }
 # cup SERVICE: recreate one service. stack layout: guarded rb_up (never db/redis; db/redis id+StartedAt checked before/after)
@@ -606,7 +612,9 @@ done
 
 log "done: A=$(http_code "$API_A_PORT") B=$(http_code "$API_B_PORT") renderer=$(health_of "${CTR_PREFIX}be-renderer") office=$(health_of "${CTR_PREFIX}be-office") print=$(health_of "${CTR_PREFIX}fe-print")"
 curl -s --max-time 5 "http://127.0.0.1:$API_A_PORT/version" || true; echo
-[[ $MODE != rollback ]] && { cleanup "$DRY" || warn "cleanup failed (deploy itself succeeded)"; }
+if [[ $MODE != rollback ]]; then
+  if [[ $NO_CLEANUP == 1 ]]; then log "cleanup skipped (--no-cleanup)"; else cleanup "$DRY" || warn "cleanup failed (deploy itself succeeded)"; fi
+fi
 if (( DRY )); then
   if (( DRYFAIL )); then log "DRY-RUN finished: nothing was changed, but a pre-flight check FAILED (see above): a real run would stop"; exit 1; fi
   log "DRY-RUN finished: nothing was changed, all pre-flight checks passed"
