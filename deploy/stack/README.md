@@ -83,6 +83,8 @@ After adoption nothing reads ~/cvotter-stack, ~/resume-builder-backend or ~/resu
 ## Deploys after adoption
 - backend: `<base>/backend/be-deploy.sh [--dry-run] [--no-cleanup] <api|print|renderer|office|all>` (git pull first; layout "stack" detected from <base>/stack/layout.env)
 - frontend: `<base>/frontend/fe-deploy.sh [--dry-run] [--no-cleanup]`
+- Ship an already tested image: `be-deploy.sh promote TAG all` / `fe-deploy.sh promote TAG` (e.g. TAG=rc-test; nothing is built). It saves the old :latest as :prev and VERIFIES that :prev exists with the old image id (abort before :latest is touched), retags TAG -> :latest (verified), does the zero-downtime B/A roll and verifies that the running containers use the promoted ids. Try it first with `--dry-run`.
+- Rollback after a promote: `be-deploy.sh --rollback all` / `fe-deploy.sh --rollback` (= back to :prev). A rollback first saves the image it replaces (as :prev, or as keep-pre-rollback-<stamp> when going back to :prev) and refuses when that save cannot be verified.
 - Rollback: `be-deploy.sh --rollback [--to TAG] all` / `fe-deploy.sh --rollback` (keep-rollback-* tags, e.g. keep-rollback-pre-cutover-20261214).
 - Rollback always means the keep-rollback-* image tags (plus :prev) via `be-deploy.sh --rollback` / `fe-deploy.sh --rollback`; it is NOT the old rb-slim compose (removed with deploy/stack/legacy/).
 - --no-cleanup skips the post-deploy image cleanup and buildx prune (tests on a shared host).

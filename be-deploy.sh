@@ -28,6 +28,18 @@
 #                exists for EVERY selected service and has the same OS base (debian codename / alpine) as the running image; if none
 #                exists the rollback is REFUSED (exit 1, also in --dry-run) and the available tags are listed. --to TAG uses exactly
 #                that tag (any base); services without it are NOT rolled (loud warning).
+#                Before :latest is retagged the current :latest is SAVED and verified (a rollback never loses the image it replaces): as
+#                :prev when rolling back to another tag; when rolling back to :prev itself (:prev must stay) as keep-pre-rollback-<stamp>.
+#                A save that cannot be verified aborts the rollback before anything is retagged.
+#   <base>/backend/be-deploy.sh promote TAG [--skip-migrate] [--yes] <api|print|renderer|office|all>   (also: --promote TAG)
+#                ship the EXACT, already tested image :TAG (e.g. rc-test) - nothing is built. Order (all-or-nothing, refuses on any failure):
+#                  1. pre-flight: every image of the selected services has :TAG and :latest (else abort, nothing changed)
+#                  2. save the rollback point: :latest -> :prev (older :prev -> rollback-1 -> rollback-2), then VERIFY that :prev exists
+#                     and its image id equals the old :latest; any mismatch aborts BEFORE :latest is touched
+#                  3. retag :TAG -> :latest and verify the id; 4. migrate (api, unless --skip-migrate), then the normal zero-downtime
+#                     roll (api-b first, api A while B serves; print/renderer/office recreated); 5. verify: the running containers use
+#                     the promoted image ids and are healthy (else exit 1 with the rollback command). No image cleanup runs afterwards.
+#                ROLLBACK to the previous image: <base>/backend/be-deploy.sh --rollback <same services>   (= --rollback --to prev)
 #   <base>/backend/be-deploy.sh --cleanup-only [--dry-run]
 #   --no-cleanup  with any deploy: skip the post-deploy image cleanup and buildx prune (tests on a shared host)
 #   --dry-run   with any mode: print every command it WOULD run (git archive, docker tag/build/up, migrate) and change nothing;
@@ -109,12 +121,15 @@ die()  { log "ERROR: $*"; exit 1; }
 warn() { log "WARNING: $*"; }
 
 NO_CLEANUP=${NO_CLEANUP:-0}   # --no-cleanup: skip the post-deploy image cleanup + buildx prune (sandbox/test runs on a shared host)
-MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""; ROLLBACK_TAG=""; DRYFAIL=0; YES=0
+MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""; ROLLBACK_TAG=""; DRYFAIL=0; YES=0; PROMOTE_TAG=""
+declare -A EXPECT_ID=()   # image repo -> id that :latest will have after promote/rollback (shown by the dry-run verify lines)
+declare -A SIM_UP=()   # --dry-run: ports whose "(re)start + wait" was only simulated; a later readiness check counts them as serving
 while (( $# )); do
   a=$1; shift
   case "$a" in
     --no-build) MODE=nobuild ;;
     --rollback) MODE=rollback ;;
+    promote|--promote) (( $# )) || die "promote needs a tag (e.g. promote rc-test)"; MODE=promote; PROMOTE_TAG=$1; shift ;;
     --cleanup-only) MODE=cleanup ;;
     --no-cleanup) NO_CLEANUP=1 ;;
     --dry-run) DRY=1 ;;
@@ -134,6 +149,10 @@ while (( $# )); do
   esac
 done
 [[ -z $ROLLBACK_TAG || $MODE == rollback ]] || die "--to only goes with --rollback"
+if [[ $MODE == promote ]]; then
+  [[ $PROMOTE_TAG =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die "promote: '$PROMOTE_TAG' is not a valid image tag"
+  [[ $PROMOTE_TAG != latest ]] || die "promote: :latest is the destination, name the tag to ship (e.g. rc-test)"
+fi
 [[ $MODE == cleanup || -n $TARGET ]] || die "name a service: api | print | renderer | office | all"
 [[ -f "$ENV_FILE" ]] || die "env file $ENV_FILE not found"
 [[ -f "$SERVICES_ENV" ]] || die "$SERVICES_ENV not found (RENDERER_SECRET / OFFICE_SECRET)"
@@ -174,8 +193,11 @@ id_of() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
 http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$1/health" || true; }
 health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || echo missing; }
 
+# port_ok PORT: /health answers 200. In --dry-run a port whose start+wait was only simulated counts as serving, so the later
+# steps (api A roll, verify) show instead of the dry-run stopping on a step it skipped itself (BUG-1947).
+port_ok() { (( DRY )) && [[ -n ${SIM_UP[$1]:-} ]] && return 0; [[ $(http_code "$1") == 200 ]]; }
 wait_port() { # port name
-  (( DRY )) && return 0
+  if (( DRY )); then SIM_UP[$1]=1; log "DRY-RUN: would wait up to ${HEALTH_WAIT}s for $2 (:$1) /health = 200 (simulated: healthy)"; return 0; fi
   local t=0 c=""
   while (( t < HEALTH_WAIT )); do
     c=$(http_code "$1"); [[ $c == 200 ]] && { log "$2 (:$1) healthy after ${t}s"; return 0; }
@@ -184,7 +206,7 @@ wait_port() { # port name
   log "$2 (:$1) not healthy within ${HEALTH_WAIT}s (last $c)"; return 1
 }
 wait_container() { # container
-  (( DRY )) && return 0
+  if (( DRY )); then log "DRY-RUN: would wait up to ${HEALTH_WAIT}s for $1 to be healthy (simulated: healthy)"; return 0; fi
   local t=0 s=""
   while (( t < HEALTH_WAIT )); do
     s=$(health_of "$1"); [[ $s == healthy ]] && { log "$1 healthy after ${t}s"; return 0; }
@@ -206,18 +228,35 @@ ctr_of() { # service -> container name (Stage D names)
 }
 running_image() { docker inspect -f '{{.Image}}' "$(ctr_of "$1")" 2>/dev/null || true; }
 
-tag_prev() { # service
-  local svc=$1 img cur oldprev r1
-  for img in $(images_for "$svc"); do
-    if [[ $img == resume-builder-migrate ]]; then cur=$(id_of "$img:latest"); else cur=$(running_image "$svc"); [[ -n $cur ]] || cur=$(id_of "$img:latest"); fi
-    [[ -n $cur ]] || continue
+# verify_tag IMG TAG WANT_ID: the tag must exist and resolve to exactly WANT_ID, else abort (a dry run only reports the check)
+verify_tag() {
+  local img=$1 t=$2 want=$3 got
+  if (( DRY )); then log "DRY-RUN would verify $img:$t exists and its image id == ${want:7:12}"; return 0; fi
+  got=$(id_of "$img:$t")
+  [[ -n $got && $got == "$want" ]] || die "VERIFY FAILED: $img:$t is '${got:7:12}' (missing or wrong), expected ${want:7:12}; aborting before anything else is changed"
+  log "verified $img:$t exists = ${got:7:12}"
+}
+# save_point IMG NAME CUR_ID: tag CUR_ID as IMG:NAME and VERIFY it. For NAME=prev the older :prev is rotated first (rollback-1, rollback-2).
+save_point() {
+  local img=$1 name=$2 cur=$3 oldprev r1
+  if [[ $name == prev ]]; then
     oldprev=$(id_of "$img:prev")
     if [[ -n $oldprev && $oldprev != "$cur" ]]; then
       r1=$(id_of "$img:rollback-1")
       [[ -n $r1 && $r1 != "$oldprev" ]] && run docker tag "$r1" "$img:rollback-2"
       run docker tag "$oldprev" "$img:rollback-1"
     fi
-    run docker tag "$cur" "$img:prev"
+  fi
+  run docker tag "$cur" "$img:$name"
+  verify_tag "$img" "$name" "$cur"
+}
+
+tag_prev() { # service
+  local svc=$1 img cur
+  for img in $(images_for "$svc"); do
+    if [[ $img == resume-builder-migrate ]]; then cur=$(id_of "$img:latest"); else cur=$(running_image "$svc"); [[ -n $cur ]] || cur=$(id_of "$img:latest"); fi
+    [[ -n $cur ]] || continue
+    save_point "$img" prev "$cur"
     log "$img: current ${cur:7:12} tagged :prev"
   done
 }
@@ -476,14 +515,79 @@ do_rollback_tags() { # service
   done
 }
 
+# --- promote: ship the exact tested image :TAG with a verified rollback point (BUG-1945) ---
+# do_promote SERVICES...: all-or-nothing. 1 pre-flight (nothing changed on failure) 2 save + verify :prev 3 retag :TAG -> :latest + verify.
+do_promote() {
+  local s img tgt cur run_id risk=0 nchg=0
+  declare -A TGT=() CUR=()
+  log "promote :$PROMOTE_TAG -> :latest for ${*}"
+  for s in "$@"; do
+    for img in $(images_for "$s"); do
+      [[ $img == resume-builder-migrate && $SKIP_MIGRATE == 1 ]] && continue
+      tgt=$(id_of "$img:$PROMOTE_TAG"); cur=$(id_of "$img:latest")
+      if [[ -z $tgt ]]; then fail "$img has no :$PROMOTE_TAG: nothing to promote (nothing was changed)"; continue; fi
+      if [[ -z $cur ]]; then fail "$img has no :latest: no rollback point can be saved (nothing was changed)"; continue; fi
+      TGT[$img]=$tgt; CUR[$img]=$cur; EXPECT_ID[$img]=$tgt
+      if [[ $tgt == "$cur" ]]; then log "$img: :$PROMOTE_TAG is already :latest (${cur:7:12}); no retag, :prev is not touched"; continue; fi
+      nchg=$((nchg+1))
+      log "$img: :latest ${cur:7:12} ($(img_desc "$img:latest")) -> :$PROMOTE_TAG ${tgt:7:12} ($(img_desc "$img:$PROMOTE_TAG"), $(os_of "$img:$PROMOTE_TAG"))"
+      if os_differs "$img:$PROMOTE_TAG" "$img:latest"; then warn "!!! $img:$PROMOTE_TAG is on '$(os_of "$img:$PROMOTE_TAG")', :latest on '$(os_of "$img:latest")': a different OS base"; risk=1; fi
+    done
+    run_id=$(running_image "$s")
+    if [[ -n $run_id && -n ${CUR[$(main_image "$s")]:-} && $run_id != "${CUR[$(main_image "$s")]}" ]]; then
+      warn "!!! the running $(ctr_of "$s") (${run_id:7:12}) is NOT the current :latest (${CUR[$(main_image "$s")]:7:12}): :prev will hold :latest, not the running image"; risk=1
+    fi
+  done
+  (( DRYFAIL == 0 )) || return 0   # dry-run: the pre-flight failures are reported above; stop here like a real run would
+  (( nchg > 0 )) || die "nothing to promote: every selected image already has :$PROMOTE_TAG as :latest (use --no-build to just re-roll)"
+  confirm_or_die "promote :$PROMOTE_TAG to :latest and roll ${*}$([[ $risk == 1 ]] && echo ' despite the warnings above')"
+  # 2. rollback point first: :prev = old :latest, verified; any failure aborts here, :latest is still untouched
+  for img in "${!TGT[@]}"; do
+    [[ ${TGT[$img]} == "${CUR[$img]}" ]] && continue
+    save_point "$img" prev "${CUR[$img]}"
+    log "$img: old :latest ${CUR[$img]:7:12} saved as :prev"
+  done
+  # 3. retag and verify
+  for img in "${!TGT[@]}"; do
+    [[ ${TGT[$img]} == "${CUR[$img]}" ]] && continue
+    run docker tag "$img:$PROMOTE_TAG" "$img:latest"
+    verify_tag "$img" latest "${TGT[$img]}"
+  done
+}
+
+# verify_rolled SERVICES...: after a promote/rollback every container must run the :latest image and be healthy.
+verify_rolled() {
+  local s img want c got bad=0 port
+  log "verify: running containers must use the :latest image ids and be healthy"
+  for s in "$@"; do
+    img=$(main_image "$s"); want=$(id_of "$img:latest"); (( DRY )) && want=${EXPECT_ID[$img]:-$want}   # dry-run: nothing was retagged, show the expected id
+    for c in $([[ $s == api ]] && echo "api api-b" || echo "$s"); do
+      [[ $B_ONLY == 1 && $c == api ]] && continue   # --b-only: api A is not rolled
+      if (( DRY )); then log "DRY-RUN would verify $(ctr_of "$c") runs ${want:7:12} ($img:latest) and is healthy"; continue; fi
+      got=$(running_image "$c")
+      if [[ $got != "$want" ]]; then log "VERIFY FAILED: $(ctr_of "$c") runs '${got:7:12}', expected ${want:7:12}"; bad=1; continue; fi
+      if [[ $s == api ]]; then
+        port=$API_A_PORT; [[ $c == api-b ]] && port=$API_B_PORT
+        if [[ $(http_code "$port") == 200 ]]; then log "verified $(ctr_of "$c") runs ${want:7:12}, /health 200"; else log "VERIFY FAILED: $(ctr_of "$c") /health is not 200"; bad=1; fi
+      else
+        if [[ $(health_of "$(ctr_of "$c")") == healthy ]]; then log "verified $(ctr_of "$c") runs ${want:7:12}, healthy"; else log "VERIFY FAILED: $(ctr_of "$c") is $(health_of "$(ctr_of "$c")")"; bad=1; fi
+      fi
+    done
+  done
+  if (( bad )); then
+    log "ABORT: verification failed. ROLLBACK (back to the previous image): $0 --rollback --to prev$([[ $MODE == rollback ]] && echo ' (or the keep-pre-rollback-* tag)') $TARGET"
+    exit 1
+  fi
+}
+
 roll_api() {
-  if [[ $MODE == build && $SKIP_MIGRATE == 0 ]]; then
+  if [[ $MODE == build || $MODE == promote ]] && (( SKIP_MIGRATE == 0 )); then
     log "migrate: prisma migrate deploy (one-off container)"
     rb_data_ready 60 || die "db/redis not healthy; nothing was restarted"; rb_guard || die "guard refused"
     run "${C[@]}" --profile tools run --rm --no-deps migrate || die "migration failed; nothing was restarted"
   fi
   # B first: it is the backup (stage A: the canary). Needs A (or the old systemd backend) serving.
-  if [[ $(http_code "$API_A_PORT") == 200 || $B_ONLY == 1 ]]; then
+  if port_ok "$API_A_PORT" || [[ $B_ONLY == 1 ]]; then
     log "recreating api-b (:$API_B_PORT)"
     cup api-b
     wait_port "$API_B_PORT" api-b || { log "ABORT: api-b unhealthy; api A untouched. logs: docker logs --tail 100 ${CTR_PREFIX}be-api-b"; exit 1; }
@@ -494,7 +598,7 @@ roll_api() {
   if systemctl is-active --quiet resume-builder-backend 2>/dev/null; then
     die "systemd resume-builder-backend still owns :$API_A_PORT; finish cutover stage D first (api-b is updated)"
   fi
-  [[ $(http_code "$API_B_PORT") == 200 ]] || die "api-b (:$API_B_PORT) not serving; refusing to restart api A"
+  port_ok "$API_B_PORT" || die "api-b (:$API_B_PORT) not serving; refusing to restart api A"
   log "recreating api (:$API_A_PORT) while api-b serves"
   cup api
   wait_port "$API_A_PORT" api || { log "ABORT: api A unhealthy; api-b keeps serving. Rollback: $0 --rollback api"; exit 1; }
@@ -580,9 +684,26 @@ case $MODE in
               RB=("${SVCS[@]}")
             fi
             if (( ${#RB[@]} == 0 )); then log "nothing to roll back: none of ${SVCS[*]} has :$RB_TAG. Nothing was changed."; exit 1; fi
+            # save the image :latest is about to lose, verified, BEFORE any retag: :prev (rotated), or - when going back TO :prev - keep-pre-rollback-<stamp>
+            STAMP=$(TZ=Asia/Karachi date +%Y%m%d-%H%M%S)
+            for s in "${RB[@]}"; do
+              for img in $(images_for "$s"); do
+                tgt=$(id_of "$img:$RB_TAG"); [[ -n $tgt ]] || continue
+                cur=$(id_of "$img:latest")
+                [[ -n $cur ]] || { fail "$img has no :latest: cannot save the image the rollback replaces (nothing was changed)"; continue; }
+                EXPECT_ID[$img]=$tgt
+                if [[ $tgt == "$cur" ]]; then log "$img: :$RB_TAG is already :latest, nothing to save"; continue; fi
+                if [[ $RB_TAG == prev ]]; then save_point "$img" "keep-pre-rollback-$STAMP" "$cur"; log "$img: replaced :latest ${cur:7:12} saved as :keep-pre-rollback-$STAMP (:prev stays)"
+                else save_point "$img" prev "$cur"; log "$img: replaced :latest ${cur:7:12} saved as :prev"; fi
+              done
+            done
+            (( DRYFAIL == 0 )) || { log "DRY-RUN finished: nothing was changed, but a pre-flight check FAILED (see above): a real run would stop"; exit 1; }
             for s in "${RB[@]}"; do do_rollback_tags "$s"; done
             SVCS=("${RB[@]}")
             log "rolling back ${SVCS[*]} to :$RB_TAG" ;;
+  promote)  do_promote "${SVCS[@]}"
+            if (( DRYFAIL )); then log "DRY-RUN finished: nothing was changed, but a pre-flight check FAILED (see above): a real run would stop"; exit 1; fi
+            log "promoted :$PROMOTE_TAG -> :latest for ${SVCS[*]}; rollback point is :prev ($0 --rollback ${SVCS[*]})" ;;
   nobuild)  : ;;
 esac
 
@@ -595,9 +716,12 @@ for s in "${SVCS[@]}"; do
   esac
 done
 
+[[ $MODE == promote || $MODE == rollback ]] && verify_rolled "${SVCS[@]}"
 log "done: A=$(http_code "$API_A_PORT") B=$(http_code "$API_B_PORT") renderer=$(health_of "${CTR_PREFIX}be-renderer") office=$(health_of "${CTR_PREFIX}be-office") print=$(health_of "${CTR_PREFIX}fe-print")"
 curl -s --max-time 5 "http://127.0.0.1:$API_A_PORT/version" || true; echo
-if [[ $MODE != rollback ]]; then
+if [[ $MODE == promote ]]; then
+  log "no image cleanup after promote (run: $0 --cleanup-only --dry-run to review). ROLLBACK: $0 --rollback ${SVCS[*]}   (back to :prev)"
+elif [[ $MODE != rollback ]]; then
   if [[ $NO_CLEANUP == 1 ]]; then log "cleanup skipped (--no-cleanup)"; else cleanup "$DRY" || warn "cleanup failed (deploy itself succeeded)"; fi
 fi
 if (( DRY )); then
