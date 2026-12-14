@@ -190,12 +190,13 @@ CMD ["node", "dist/services/renderer/index.js"]
 
 # =============================================================================
 # target: office (LibreOffice runner; compose adds read_only + tmpfs + pids limit + internal network)
+# Slim 2026-12-14: -nogui packages (Writer for doc/docx/odt/rtf/txt, Calc for xls/xlsx/ods/csv), --no-install-recommends.
 # fonts-noto-core (owner-approved 2026-12-13): Noto Naskh Arabic so Urdu/Arabic in Word/Excel -> PDF is not tofu.
 # =============================================================================
 FROM base AS office
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      libreoffice-core libreoffice-writer libreoffice-calc util-linux \
+      libreoffice-core-nogui libreoffice-writer-nogui libreoffice-calc-nogui util-linux \
       fonts-liberation fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core \
       fonts-noto-core fontconfig \
  && rm -rf /var/lib/apt/lists/* \
