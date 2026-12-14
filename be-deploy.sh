@@ -171,7 +171,7 @@ url_safe_check() {
 LOCK=/tmp/be-deploy.lock; if [[ $LAYOUT == stack ]]; then mkdir -p "$STACK_DIR/run"; LOCK=$STACK_DIR/run/be-deploy.lock; fi
 if (( DRY == 0 )); then exec 9>"$LOCK"; flock -n 9 || die "another be-deploy.sh is already running"; fi
 if [[ $LAYOUT == stack ]] && (( DRY == 0 )); then
-  pending=$(rb_adopt_pending); [[ -z $pending ]] || die "an adoption was interrupted ($pending): run deploy/stack/adopt.sh --layout $RB_LAYOUT --recover first"
+  pending=$(rb_adopt_pending); [[ -z $pending ]] || die "an adoption or restore is unresolved ($pending): run deploy/stack/adopt.sh --layout $RB_LAYOUT --recover first"
 fi
 
 run() { if (( DRY )); then log "DRY-RUN would run: $*"; else "$@"; fi; }
