@@ -1,29 +1,33 @@
 # =============================================================================
-# CVotter (resume-builder) - FULL STACK with the SLIM 3-service backend   [DRAFT 2026-12-13]
+# CVotter (resume-builder) - APP STACK (repo layout "stack", 2026-12-14)
 #
-#   host nginx :443 -> frontend A/B   127.0.0.1:3000/3001 (network_mode host, unchanged)
-#                   -> api A / api-b  127.0.0.1:4000 / :4001 (published, loopback only)
+#   host nginx :443 -> frontend A/B   127.0.0.1:$FE_A_PORT/$FE_B_PORT (network_mode host)
+#                   -> api A / api-b  127.0.0.1:$API_A_PORT / $API_B_PORT (published, loopback only)
 #   api  --(net render, internal)--> renderer:4100  (Chrome) --http--> frontend-print:3000/print/<id>
-#                                     frontend-print = private frontend built from frontend feat/slim-backend
-#                                     (>= 8ea5eca) with PRINT_ALLOW_HTTP_ORIGIN=1 (drops CSP
-#                                     upgrade-insecure-requests on /print/<id> ONLY); its /rb-api goes to
+#                                     frontend-print = private frontend (PRINT_ALLOW_HTTP_ORIGIN=1, CSP
+#                                     upgrade-insecure-requests dropped on /print/<id> ONLY); its /rb-api goes to
 #                                     api-pool:4000 (alias of api + api-b on the render net)
 #   FALLBACK (documented, not default): -f docker-compose.print-netns.yml = the old loopback design
-#                                     (frontend-print in renderer's netns + print-proxy, public frontend image)
 #   api  --(net office, internal)--> office:4200    (LibreOffice, read-only rootfs, no egress)
-#   api  --(net default)-----------> postgres:5432, redis:6379, internet (Gemini, SMTP, OAuth)
+#   api  --(net default = DB_NETWORK)--> postgres:5432, redis:6379, internet (Gemini, SMTP, OAuth)
 #
-# Same project name / service names / volume names as today (resume-builder, pgdata, redisdata, frontend,
-# frontend-b), so nothing existing is migrated. postgres/redis keep their 127.0.0.1 ports for the old
-# systemd backend until it is retired. The network "default" IS today's resume-builder_default.
+# postgres + redis are NOT in this file (docker-compose.data.yml, own project RB_DATA_PROJECT). This file can never
+# create, recreate, start or stop them: no such services, no depends_on, all three networks are EXTERNAL (created
+# once by setup-server.sh --steps networks, or the existing live networks). The api waits for the db itself
+# (the scripts check db/redis health first via stack-lib.sh rb_data_ready, and rb_up guards every "up").
 #
-# Env files (both passed with --env-file, so values interpolate below; nothing is printed):
-#   ENV_FILE       app .env (current server: /home/ubuntu/resume-builder-backend/.env, unchanged)
+# Every path, name and port comes from <base>/stack/layout.env (setup-server.sh writes it; no secrets) and is
+# REQUIRED (:?) - nothing defaults to ~/cvotter-stack or ~/resume-builder-*. Run compose only through the scripts
+# (stack-lib.sh rb_load_layout exports layout.env, so it wins over any same-named key in the app .env), or by hand:
+#   docker compose -p "$RB_PROJECT" --project-directory "$STACK_DIR" --env-file "$ENV_FILE" \
+#     --env-file "$SERVICES_ENV" --env-file <base>/stack/layout.env -f <backend>/deploy/stack/docker-compose.yml ...
+#
+# Env files (values interpolate below; nothing is printed):
+#   ENV_FILE       app .env (chmod 600)
 #   services.env   RENDERER_SECRET + OFFICE_SECRET (setup-server.sh generates it if missing)
-# RENDERER_URL / OFFICE_URL are set HERE (not in .env), so the old systemd backend never sees them.
 # Renderer and office get ONLY their own secret, never the app .env.
 # =============================================================================
-name: resume-builder
+name: ${RB_PROJECT:?RB_PROJECT must be set (layout.env)}
 
 x-logging: &logging
   driver: json-file
@@ -32,62 +36,22 @@ x-logging: &logging
     max-file: "3"
 
 networks:
-  default: {}                 # resume-builder_default: postgres, redis, api (has egress)
-  render:
-    internal: true            # api <-> renderer(+frontend-print). No egress.
-  office:
-    internal: true            # api <-> office. No egress.
+  default:                    # postgres, redis, api (has egress); live: resume-builder_default
+    external: true
+    name: ${DB_NETWORK:?DB_NETWORK must be set (layout.env)}
+  render:                     # api <-> renderer(+frontend-print). Created --internal (no egress).
+    external: true
+    name: ${RENDER_NETWORK:?RENDER_NETWORK must be set (layout.env)}
+  office:                     # api <-> office. Created --internal (no egress).
+    external: true
+    name: ${OFFICE_NETWORK:?OFFICE_NETWORK must be set (layout.env)}
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    command: [postgres, -c, shared_buffers=64MB, -c, max_connections=20, -c, work_mem=4MB,
-              -c, effective_cache_size=512MB, -c, maintenance_work_mem=32MB]
-    mem_limit: 256m
-    memswap_limit: 256m
-    cpus: 1.0
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-resume}
-      POSTGRES_DB: ${POSTGRES_DB:-resume_builder}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
-    ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-      start_period: 10s
-    logging: *logging
-
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
-    command: ["sh", "-c", "exec redis-server --appendonly yes --save 60 1000 --maxmemory 64mb --maxmemory-policy volatile-lru --requirepass \"$${REDIS_PASSWORD}\""]
-    mem_limit: 96m
-    memswap_limit: 96m
-    cpus: 0.5
-    ports:
-      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    logging: *logging
-
   # ---------------- public frontends (unchanged from today) ----------------
   frontend:
-    container_name: fe-a
+    container_name: ${CTR_PREFIX:-}fe-a
     build:
-      context: ${FRONTEND_DIR:-/home/ubuntu/resume-builder-frontend}
+      context: ${FRONTEND_DIR:?FRONTEND_DIR must be set (layout.env)}
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_URL: http://127.0.0.1:${BACKEND_PORT:-4000}
@@ -107,11 +71,12 @@ services:
       NODE_ENV: production
       NODE_OPTIONS: --max-old-space-size=192
       HOSTNAME: 127.0.0.1
-      PORT: ${FRONTEND_PORT:-3000}
-      # 127.0.0.1:4000 = api A (or the old systemd backend before stage D). Optional SSR failover:
-      # http://127.0.0.1:4090 (nginx loopback listener, A -> B).
-      API_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://127.0.0.1:4000}
-      API_URL: ${BACKEND_INTERNAL_URL:-http://127.0.0.1:4000}
+      PORT: ${FE_A_PORT:?FE_A_PORT must be set (layout.env)}
+      # Server-side (SSR) calls to the API go through the nginx loopback listener (127.0.0.1:SSR_API_PORT, default 4090):
+      # it balances api A / api-b with passive failover, so replacing one api replica causes no SSR error. Required
+      # (layout.env: BACKEND_INTERNAL_URL); install the listener first: setup-server.sh --steps nginx-ssr.
+      API_INTERNAL_URL: ${BACKEND_INTERNAL_URL:?BACKEND_INTERNAL_URL must be set (layout.env, see layout.env.example)}
+      API_URL: ${BACKEND_INTERNAL_URL:?BACKEND_INTERNAL_URL must be set (layout.env)}
       NEXT_PUBLIC_SITE_URL: ${APP_URL:?APP_URL must be set}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/robots.txt').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -122,19 +87,19 @@ services:
     logging: *logging
 
   frontend-b:
-    container_name: fe-b
+    container_name: ${CTR_PREFIX:-}fe-b
     extends:
       service: frontend
     build: !reset null
     environment:
-      PORT: "3001"
+      PORT: ${FE_B_PORT:?FE_B_PORT must be set (layout.env)}
 
   # ---------------- API A (127.0.0.1:4000) ----------------
   api:
-    container_name: be-api-a
+    container_name: ${CTR_PREFIX:-}be-api-a
     build:
-      context: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}
-      dockerfile: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}/Dockerfile
+      context: ${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}
+      dockerfile: ${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}/Dockerfile
       target: api
       args:
         GIT_SHA: ${BE_GIT_SHA:-}
@@ -151,7 +116,7 @@ services:
     ulimits:
       nofile: { soft: 65536, hard: 65536 }
     ports:
-      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:${API_A_PORT:?API_A_PORT must be set (layout.env)}:4000"
     networks:
       default: {}
       render:
@@ -159,7 +124,7 @@ services:
       office:
         aliases: [api-pool]
     env_file:
-      - path: ${ENV_FILE:-.env}
+      - path: ${ENV_FILE:?ENV_FILE must be set (layout.env)}
         required: true
     # environment: wins over env_file. Overrides the host-only values the old .env keeps for systemd.
     environment:
@@ -192,25 +157,22 @@ services:
       FRONTEND_PUBLIC_DIR: /srv/frontend-public
       FONTS_DIR: /srv/frontend-public/fonts
     volumes:
-      - ${DATA_DIR:-/home/ubuntu/resume-builder-data}/uploads:/app/uploads
+      - ${DATA_DIR:?DATA_DIR must be set (layout.env)}/uploads:/app/uploads
       - rbpdf-a:/app/tmp/pdf
-      - ${SIGN_DIR:-/var/lib/rb-sign}:/var/lib/rb-sign
-      - ${GEOIP_DIR:-/home/ubuntu/resume-builder-backend/data/geoip}:/app/data/geoip:ro
-      - ${FRONTEND_DIR:-/home/ubuntu/resume-builder-frontend}/public:/srv/frontend-public:ro
-    depends_on:
-      postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
+      - ${SIGN_DIR:?SIGN_DIR must be set (layout.env)}:/var/lib/rb-sign
+      - ${GEOIP_DIR:?GEOIP_DIR must be set (layout.env)}:/app/data/geoip:ro
+      - ${FRONTEND_DIR:?FRONTEND_DIR must be set (layout.env)}/public:/srv/frontend-public:ro
     logging: *logging
 
   # ---------------- API B (127.0.0.1:4001): warm standby / stage-A canary ----------------
   api-b:
-    container_name: be-api-b
+    container_name: ${CTR_PREFIX:-}be-api-b
     extends:
       service: api
     build: !reset null
     image: resume-builder-api:${API_B_TAG:-latest}
     ports: !override
-      - "127.0.0.1:4001:4000"
+      - "127.0.0.1:${API_B_PORT:?API_B_PORT must be set (layout.env)}:4000"
     environment:
       # Stage E (font commit) points B at the canary renderer: API_B_RENDERER_URL=http://renderer-canary:4100
       RENDERER_URL: ${API_B_RENDERER_URL:-http://renderer:4100}
@@ -221,8 +183,8 @@ services:
   migrate:
     profiles: [tools]
     build:
-      context: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}
-      dockerfile: ${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}/Dockerfile
+      context: ${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}
+      dockerfile: ${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}/Dockerfile
       target: migrate
       args:
         GIT_SHA: ${BE_GIT_SHA:-}
@@ -231,23 +193,21 @@ services:
     mem_limit: 512m
     networks: [default]
     env_file:
-      - path: ${ENV_FILE:-.env}
+      - path: ${ENV_FILE:?ENV_FILE must be set (layout.env)}
         required: true
     environment:
       DATABASE_URL: ${API_DATABASE_URL:-postgresql://${POSTGRES_USER:-resume}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-resume_builder}?schema=public}
       RUN_MIGRATIONS: "true"
       RUN_SEED: ${RUN_SEED:-false}
       PRISMA_SYNC_SCHEMA: "false"   # never inherit the host .env value (true); migrate deploy only
-    depends_on:
-      postgres: { condition: service_healthy }
     logging: *logging
 
   # ---------------- renderer (Chrome) ----------------
   renderer:
-    container_name: be-renderer
+    container_name: ${CTR_PREFIX:-}be-renderer
     build:
-      context: ${BACKEND_DIR_RENDERER:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}
-      dockerfile: ${BACKEND_DIR_RENDERER:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}/Dockerfile
+      context: ${BACKEND_DIR_RENDERER:-${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}}
+      dockerfile: ${BACKEND_DIR_RENDERER:-${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}}/Dockerfile
       target: renderer
       args:
         GIT_SHA: ${BE_GIT_SHA_RENDERER:-${BE_GIT_SHA:-}}
@@ -278,15 +238,15 @@ services:
       # no PRINT_PROXY_* here: print-proxy only runs in the netns fallback
     volumes:
       # print fonts (frontend public/fonts incl. pdf/NotoNaskhArabic*, pdf/NotoSans*): FONTS_DIR=/srv/fonts
-      - ${FONTS_SRC_DIR:-${FRONTEND_DIR:-/home/ubuntu/resume-builder-frontend}/public/fonts}:/srv/fonts:ro
+      - ${FONTS_SRC_DIR:-${FRONTEND_DIR:?FRONTEND_DIR must be set (layout.env)}/public/fonts}:/srv/fonts:ro
     logging: *logging
 
   # The print view: a PRIVATE frontend instance on the internal render net (preferred design).
   # Built from frontend feat/slim-backend (>= 8ea5eca). PRINT_ALLOW_HTTP_ORIGIN=1 is set ONLY here.
   frontend-print:
-    container_name: fe-print
+    container_name: ${CTR_PREFIX:-}fe-print
     build:
-      context: ${FRONTEND_PRINT_DIR:-${FRONTEND_DIR:-/home/ubuntu/resume-builder-frontend}}
+      context: ${FRONTEND_PRINT_DIR:-${FRONTEND_DIR:?FRONTEND_DIR must be set (layout.env)}}
       dockerfile: Dockerfile
       args:
         # same build args as the public frontend (parity); the print page only uses same-origin /rb-api
@@ -322,7 +282,7 @@ services:
   # ---------------- stage E canary (profile "canary"): renderer with the font commit ----------------
   # Loads the same frontend-print; api-b is pointed at it with API_B_RENDERER_URL=http://renderer-canary:4100.
   renderer-canary:
-    container_name: be-renderer-canary
+    container_name: ${CTR_PREFIX:-}be-renderer-canary
     extends:
       service: renderer
     profiles: [canary]
@@ -331,10 +291,10 @@ services:
 
   # ---------------- office runner (LibreOffice) ----------------
   office:
-    container_name: be-office
+    container_name: ${CTR_PREFIX:-}be-office
     build:
-      context: ${BACKEND_DIR_OFFICE:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}
-      dockerfile: ${BACKEND_DIR_OFFICE:-${BACKEND_DIR:-/home/ubuntu/resume-builder-backend}}/Dockerfile
+      context: ${BACKEND_DIR_OFFICE:-${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}}
+      dockerfile: ${BACKEND_DIR_OFFICE:-${BACKEND_DIR:?BACKEND_DIR must be set (layout.env)}}/Dockerfile
       target: office
       args:
         GIT_SHA: ${BE_GIT_SHA_OFFICE:-${BE_GIT_SHA:-}}
@@ -369,8 +329,6 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     logging: *logging
 
-volumes:
-  pgdata:
-  redisdata:
+volumes:                      # pdf scratch dirs only (<project>_rbpdf-a/b); db/redis volumes are in docker-compose.data.yml
   rbpdf-a:
   rbpdf-b:

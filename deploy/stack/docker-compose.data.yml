@@ -1,0 +1,85 @@
+# =============================================================================
+# CVotter - DATA STACK: postgres + redis ONLY (own compose project RB_DATA_PROJECT, default "cvotter-data")
+#
+# Kept apart from the app stack (docker-compose.yml) so that no app deploy can ever create, recreate, start or stop
+# the database or redis. The app reaches them over the external network DB_NETWORK by the aliases postgres / redis.
+#
+# Settings are IDENTICAL to the live containers rb-db-postgres / rb-redis (2026-12-14): image (pinned by digest, so a
+# later pull of the tag can never change the database engine; bump the digest deliberately), command, limits,
+# healthchecks, loopback ports 5432/6379, volumes resume-builder_pgdata / resume-builder_redisdata, network
+# resume-builder_default. Volumes and network are EXTERNAL here (created once by setup-server.sh --steps networks,data
+# on a fresh server; on the live server they already exist), so even "down -v" on this project can never delete data.
+#
+# Only setup-server.sh --steps data uses this file, and only to START containers that do not exist yet (fresh server):
+#   it skips any container that already exists (whatever project owns it) and always passes --no-recreate.
+# On the live server rb-db-postgres / rb-redis keep running untouched (they still carry the old compose labels;
+# nothing reads the old compose files at runtime). Replacing them with this project is a SEPARATE, explicitly approved
+# step (stop old -> up this file), never part of a deploy or of adopt.sh.
+# =============================================================================
+name: ${RB_DATA_PROJECT:?RB_DATA_PROJECT must be set (layout.env)}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  default:
+    external: true
+    name: ${DB_NETWORK:?DB_NETWORK must be set (layout.env)}
+
+volumes:
+  pgdata:
+    external: true
+    name: ${PGDATA_VOLUME:?PGDATA_VOLUME must be set (layout.env)}
+  redisdata:
+    external: true
+    name: ${REDISDATA_VOLUME:?REDISDATA_VOLUME must be set (layout.env)}
+
+services:
+  postgres:
+    container_name: ${DB_CONTAINER:?DB_CONTAINER must be set (layout.env)}
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d   # pinned: the digest of the image rb-db-postgres runs (2026-12-14)
+    restart: unless-stopped
+    command: [postgres, -c, shared_buffers=64MB, -c, max_connections=20, -c, work_mem=4MB,
+              -c, effective_cache_size=512MB, -c, maintenance_work_mem=32MB]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1.0
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-resume}
+      POSTGRES_DB: ${POSTGRES_DB:-resume_builder}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    ports:
+      - "127.0.0.1:${DB_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    logging: *logging
+
+  redis:
+    container_name: ${REDIS_CONTAINER:?REDIS_CONTAINER must be set (layout.env)}
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe   # pinned: the digest of the image rb-redis runs (2026-12-14)
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --save 60 1000 --maxmemory 64mb --maxmemory-policy volatile-lru --requirepass \"$${REDIS_PASSWORD}\""]
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.5
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *logging
