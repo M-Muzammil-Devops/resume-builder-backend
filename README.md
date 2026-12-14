@@ -224,7 +224,7 @@ echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-rb-swap.conf && sudo sysctl 
 
 ## Fix batch R17 (QA run 17)
 
-- **Version endpoint:** `GET /version` (nginx: `/rb-api/version`, public, `no-store`) returns `{ be: { sha, builtAt, dirty, startedAt }, fe: { sha, builtAt } | null }`. `npm run build` writes `dist/version.json` (`scripts/write-version.mjs`, git SHA or `GIT_SHA`); the frontend part is read from the frontend's `/version.json` on the same host (`FRONTEND_VERSION_URL`, default `http://127.0.0.1:$FRONTEND_PORT/version.json`, cached 30 s). Only SHAs and times are returned. For the frontend image set `FE_GIT_SHA=$(git -C <frontend> rev-parse HEAD)` when running compose (`deploy.sh` does it).
+- **Version endpoint:** `GET /version` (nginx: `/rb-api/version`, public, `no-store`) returns `{ be: { sha, builtAt, dirty, startedAt }, fe: { sha, builtAt } | null }`. `npm run build` writes `dist/version.json` (`scripts/write-version.mjs`, git SHA or `GIT_SHA`); the frontend part is read from the frontend's `/version.json` on the same host (`FRONTEND_VERSION_URL`, default `http://127.0.0.1:$FRONTEND_PORT/version.json`, cached 30 s). Only SHAs and times are returned. For the frontend image set `FE_GIT_SHA=$(git -C <frontend> rev-parse HEAD)` when running compose.
 - **nginx 404 caching (BUG-1720):** the long `Cache-Control` of the static locations is chosen by `map $status` (`$rb_cc_static` / `$rb_cc_immutable`): only 200 / 204 / 206 / 304 are cached, errors get `no-store`. Existing hosts: run the same change by hand (back up, `nginx -t`, reload).
 
 ## Users & Activity, cookie consent, PDF & template control (admin)

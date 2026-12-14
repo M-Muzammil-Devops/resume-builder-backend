@@ -54,3 +54,8 @@ data/geoip/
 rb-sign/
 *.key.pem
 *.p12
+
+# local backups never belong in git
+*.bak-*
+*.sh.bak*
+dist.bak*/
