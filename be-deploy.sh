@@ -16,7 +16,11 @@
 #
 # Usage:
 #   ~/resume-builder-backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] [--renderer-ref REF] [--office-ref REF]
-#                                         [--print-ref REF] [--follow-ref] [--tooling-ref REF] <api|print|renderer|office|all>
+#                                         [--print-ref REF] [--follow-ref] [--tooling-ref REF] [--be-ref REF] [--fe-ref REF]
+#                                         [--yes] <api|print|renderer|office|all>
+#                the plan prints every service's ref, sha and where it came from; when api would be built from a ref other than
+#                staging that came only from the checked-out branch (no BE_REF / --be-ref), a loud warning is printed and a real
+#                run asks you to type yes (or needs --yes)
 #                print (fe-print) stays at the sha the running fe-print reports (/app/public/version.json) unless --print-ref REF;
 #                --follow-ref = renderer, office AND print follow BE_REF / FE_REF
 #   ~/resume-builder-backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag one CONSISTENT rollback
@@ -52,6 +56,10 @@
 set -euo pipefail
 
 PRINT_MODE=${PRINT_MODE:-http}        # http (preferred) | netns (fallback: docker-compose.print-netns.yml)
+# where each ref came from (shown in the plan): env, flag, checked-out branch, default
+SRC_BE=${BE_REF:+env BE_REF}; SRC_FE=${FE_REF:+env FE_REF}
+SRC_RENDERER=${RENDERER_REF:+env RENDERER_REF}; SRC_OFFICE=${OFFICE_REF:+env OFFICE_REF}; SRC_PRINT=${PRINT_REF:+env PRINT_REF}
+SRC_RENDERER=${SRC_RENDERER:-default}; SRC_OFFICE=${SRC_OFFICE:-default}; SRC_PRINT=${SRC_PRINT:-default}
 BE_REF=${BE_REF:-}                    # default: the branch checked out in the backend repo (staging on the live server)
 FE_REF=${FE_REF:-}                    # default: the branch checked out in the frontend repo
 RENDERER_REF=${RENDERER_REF:-live}    # live (keep the running sha) | follow (= BE_REF) | any ref/sha
@@ -88,9 +96,10 @@ export STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR 
 FRONTEND_REPO=$FRONTEND_DIR
 # Refs default to the checked-out branch (works with setup-server.sh --branch X); detached HEAD -> HEAD. Nothing is pulled:
 # run "git -C <repo> pull" first to deploy new commits.
+short_ref() { if [[ $1 =~ ^[0-9a-f]{40}$ ]]; then echo "${1:0:7}"; else echo "$1"; fi; }   # full sha -> 7 chars, names as they are
 cur_ref() { git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || echo HEAD; }
-[[ -n $BE_REF ]] || BE_REF=$(cur_ref "$BACKEND_REPO")
-[[ -n $FE_REF ]] || FE_REF=$(cur_ref "$FRONTEND_REPO")
+[[ -n $BE_REF ]] || { BE_REF=$(cur_ref "$BACKEND_REPO"); SRC_BE="checked-out branch of $BACKEND_REPO"; }
+[[ -n $FE_REF ]] || { FE_REF=$(cur_ref "$FRONTEND_REPO"); SRC_FE="checked-out branch of $FRONTEND_REPO"; }
 BUILD_ROOT=$STACK_DIR/build
 case $PRINT_MODE in
   http) ;;
@@ -102,7 +111,7 @@ log()  { echo "[$(TZ=Asia/Karachi date '+%F %T PKT')] $*"; }
 die()  { log "ERROR: $*"; exit 1; }
 warn() { log "WARNING: $*"; }
 
-MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""; ROLLBACK_TAG=""; DRYFAIL=0
+MODE=build; DRY=0; SKIP_MIGRATE=0; B_ONLY=0; TARGET=""; ROLLBACK_TAG=""; DRYFAIL=0; YES=0
 while (( $# )); do
   a=$1; shift
   case "$a" in
@@ -112,11 +121,14 @@ while (( $# )); do
     --dry-run) DRY=1 ;;
     --skip-migrate) SKIP_MIGRATE=1 ;;
     --b-only) B_ONLY=1 ;;
-    --renderer-ref) (( $# )) || die "--renderer-ref needs a ref"; RENDERER_REF=$1; shift ;;
-    --office-ref) (( $# )) || die "--office-ref needs a ref"; OFFICE_REF=$1; shift ;;
+    --renderer-ref) (( $# )) || die "--renderer-ref needs a ref"; RENDERER_REF=$1; SRC_RENDERER="flag --renderer-ref"; shift ;;
+    --office-ref) (( $# )) || die "--office-ref needs a ref"; OFFICE_REF=$1; SRC_OFFICE="flag --office-ref"; shift ;;
+    --be-ref) (( $# )) || die "--be-ref needs a ref"; BE_REF=$1; SRC_BE="flag --be-ref"; shift ;;
+    --fe-ref) (( $# )) || die "--fe-ref needs a ref"; FE_REF=$1; SRC_FE="flag --fe-ref"; shift ;;
+    --yes) YES=1 ;;
     --tooling-ref) (( $# )) || die "--tooling-ref needs a ref"; TOOLING_REF=$1; shift ;;
-    --follow-ref) RENDERER_REF=follow; OFFICE_REF=follow; PRINT_REF=follow ;;
-    --print-ref) (( $# )) || die "--print-ref needs a ref"; PRINT_REF=$1; shift ;;
+    --follow-ref) RENDERER_REF=follow; OFFICE_REF=follow; PRINT_REF=follow; SRC_RENDERER="flag --follow-ref"; SRC_OFFICE=$SRC_RENDERER; SRC_PRINT=$SRC_RENDERER ;;
+    --print-ref) (( $# )) || die "--print-ref needs a ref"; PRINT_REF=$1; SRC_PRINT="flag --print-ref"; shift ;;
     --to) (( $# )) || die "--to needs a tag (e.g. keep-rollback-20261214)"; ROLLBACK_TAG=$1; shift ;;
     api|print|renderer|office|all) TARGET=$a ;;
     *) die "unknown argument $a (see the header of this script)" ;;
@@ -244,7 +256,7 @@ live_sha() { # service (renderer|office) -> full sha from the running container'
   docker exec "$(ctr_of "$1")" cat /app/dist/version.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true
 }
 plan_backend() { # services (api migrate renderer office): fills PLAN_*, exports the per-service build dirs and shas
-  local svc ref why sha tool dir v
+  local svc ref why sha tool dir v src
   if [[ -z $TOOL_SHA ]]; then
     v=${TOOLING_REF:-$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)}
     TOOL_SHA=$(git -C "$BACKEND_REPO" rev-parse --verify --quiet "$v^{commit}" 2>/dev/null) || TOOL_SHA=""
@@ -252,15 +264,15 @@ plan_backend() { # services (api migrate renderer office): fills PLAN_*, exports
   for svc in "$@"; do
     case $svc in
       renderer|office)
-        v=$RENDERER_REF; [[ $svc == office ]] && v=$OFFICE_REF
+        v=$RENDERER_REF; src=$SRC_RENDERER; [[ $svc == office ]] && { v=$OFFICE_REF; src=$SRC_OFFICE; }
         case $v in
-          follow) ref=$BE_REF; why="follows BE_REF" ;;
+          follow) ref=$BE_REF; why="follows BE_REF ($SRC_BE); ${svc^^}_REF=follow from $src" ;;
           live)   ref=$(live_sha "$svc")
-                  if [[ -n $ref ]]; then why="live: kept at the version.json sha of $(ctr_of "$svc")"
-                  else ref=$BE_REF; why="no running $(ctr_of "$svc") to read: BE_REF"; warn "$svc: cannot read the live version.json, using BE_REF $BE_REF"; fi ;;
-          *)      ref=$v; why="explicit ref" ;;
+                  if [[ -n $ref ]]; then why="live version.json of $(ctr_of "$svc"); ${svc^^}_REF=live from $src"
+                  else ref=$BE_REF; why="no running $(ctr_of "$svc") to read, so BE_REF ($SRC_BE)"; warn "$svc: cannot read the live version.json, using BE_REF $BE_REF"; fi ;;
+          *)      ref=$v; why="${svc^^}_REF from $src" ;;
         esac ;;
-      *) ref=$BE_REF; why="BE_REF" ;;
+      *) ref=$BE_REF; why="BE_REF from $SRC_BE" ;;
     esac
     sha=$(git -C "$BACKEND_REPO" rev-parse --verify --quiet "$ref^{commit}") || die "$BACKEND_REPO: ref '$ref' ($svc) not found"
     tool=""
@@ -270,7 +282,7 @@ plan_backend() { # services (api migrate renderer office): fills PLAN_*, exports
     fi
     dir=$BUILD_ROOT/backend-${sha:0:7}${tool:+-t${tool:0:7}}
     PLAN_SHA[$svc]=$sha; PLAN_TOOL[$svc]=$tool; PLAN_DIR[$svc]=$dir
-    log "plan $svc: app ${sha:0:7} ($why)$([[ -n $tool ]] && echo ", Dockerfile/docker from ${tool:0:7}") -> $dir"
+    log "plan $svc: ref $(short_ref "$ref") = ${sha:0:7} [$why]$([[ -n $tool ]] && echo ", Dockerfile/docker from ${tool:0:7}") -> $dir"
   done
   # compose variables: api+migrate share BACKEND_DIR / BE_GIT_SHA; renderer and office have their own
   if [[ -n ${PLAN_DIR[api]:-} ]]; then BACKEND_DIR=${PLAN_DIR[api]}; BE_GIT_SHA=${PLAN_SHA[api]}; fi
@@ -336,21 +348,34 @@ preflight_build() { # service names
   build_list "$@"
   if [[ " ${BUILD_LIST[*]} " == *" frontend-print "* ]]; then plan_print; fi
   if (( ${#BACKEND_LIST[@]} )); then plan_backend "${BACKEND_LIST[@]}"; check_build_inputs "${BACKEND_LIST[@]}"; fi
+  if [[ " ${BACKEND_LIST[*]} " == *" api "* && $BE_REF != staging && $SRC_BE != env* && $SRC_BE != flag* ]]; then
+    warn "!!! api/migrate would be built from '$BE_REF' (${PLAN_SHA[api]:0:7}), NOT staging. It came from the $SRC_BE, not from BE_REF/--be-ref."
+    warn "!!! Wrong checkout? Live deploys run from the staging checkout. To mean it, set BE_REF=$BE_REF (or --be-ref $BE_REF)."
+    confirm_or_die "build api/migrate from $BE_REF"
+  fi
+}
+# Real runs: type "yes" (or pass --yes); --dry-run only reports.
+confirm_or_die() { # what
+  if (( DRY )); then warn "DRY-RUN: a real run would ask you to type yes here (or need --yes)"; return 0; fi
+  if (( YES )); then log "--yes given: continuing ($1)"; return 0; fi
+  [[ -t 0 ]] || die "not confirmed ($1): no terminal to ask; pass --yes or set the ref explicitly. Nothing was changed."
+  local ans; read -r -p "Type yes to $1: " ans
+  [[ $ans == yes ]] || die "not confirmed; nothing was changed"
 }
 # fe-print app ref: the sha the running fe-print reports, unless --print-ref / --follow-ref. Sets PRINT_BUILD_REF.
 plan_print() {
   local v why
   case $PRINT_REF in
-    follow) v=$FE_REF; why="follows FE_REF" ;;
+    follow) v=$FE_REF; why="follows FE_REF ($SRC_FE); PRINT_REF=follow from $SRC_PRINT" ;;
     live)   v=$(docker exec fe-print cat /app/public/version.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)
-            if [[ -n $v ]]; then why="live: kept at the version.json sha of fe-print"
-            else v=$FE_REF; why="no running fe-print to read: FE_REF"; warn "print: cannot read the live fe-print version.json, using FE_REF $FE_REF"; fi ;;
-    *)      v=$PRINT_REF; why="explicit ref" ;;
+            if [[ -n $v ]]; then why="live version.json of fe-print; PRINT_REF=live from $SRC_PRINT"
+            else v=$FE_REF; why="no running fe-print to read, so FE_REF ($SRC_FE)"; warn "print: cannot read the live fe-print version.json, using FE_REF $FE_REF"; fi ;;
+    *)      v=$PRINT_REF; why="PRINT_REF from $SRC_PRINT" ;;
   esac
   local sha
   sha=$(git -C "$FRONTEND_REPO" rev-parse --verify --quiet "$v^{commit}") || die "$FRONTEND_REPO: print ref '$v' not found"
   PRINT_BUILD_REF=$v
-  log "plan frontend-print: app ${sha:0:7} ($why)"
+  log "plan frontend-print: ref $(short_ref "$v") = ${sha:0:7} [$why]"
 }
 
 do_build() { # service names (preflight_build ran already)
@@ -481,7 +506,7 @@ if [[ $MODE == cleanup ]]; then cleanup "$DRY"; exit 0; fi
 if [[ $TARGET == all ]]; then
   if [[ $PRINT_MODE == http ]]; then SVCS=(print renderer office api); else SVCS=(renderer office api); fi
 else SVCS=("$TARGET"); fi
-log "layout=$LAYOUT mode=$MODE services=${SVCS[*]} env=$ENV_FILE before: A=$(http_code 4000) B=$(http_code 4001)"
+log "layout=$LAYOUT mode=$MODE services=${SVCS[*]} BE_REF=$BE_REF ($SRC_BE) FE_REF=$FE_REF ($SRC_FE) env=$ENV_FILE before: A=$(http_code 4000) B=$(http_code 4001)"
 
 case $MODE in
   build)    preflight_build "${SVCS[@]}"
