@@ -27,7 +27,7 @@ services:
 
   frontend-print:
     build: !reset null
-    image: resume-builder-frontend:${IMAGE_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-frontend:${IMAGE_TAG:-latest}
     networks: !reset null
     network_mode: "service:renderer"
     depends_on:

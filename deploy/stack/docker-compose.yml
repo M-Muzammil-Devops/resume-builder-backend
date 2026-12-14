@@ -60,7 +60,7 @@ services:
         NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}
         NEXT_PUBLIC_PDF_GUEST_COPY: ${NEXT_PUBLIC_PDF_GUEST_COPY:-}
         GIT_SHA: ${FE_GIT_SHA:-}
-    image: resume-builder-frontend:${IMAGE_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-frontend:${IMAGE_TAG:-latest}
     restart: unless-stopped
     mem_limit: 320m
     memswap_limit: 320m
@@ -103,7 +103,7 @@ services:
       target: api
       args:
         GIT_SHA: ${BE_GIT_SHA:-}
-    image: resume-builder-api:${API_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-api:${API_TAG:-latest}
     restart: unless-stopped
     init: false
     mem_limit: 512m
@@ -170,7 +170,7 @@ services:
     extends:
       service: api
     build: !reset null
-    image: resume-builder-api:${API_B_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-api:${API_B_TAG:-latest}
     ports: !override
       - "127.0.0.1:${API_B_PORT:?API_B_PORT must be set (layout.env)}:4000"
     environment:
@@ -188,7 +188,7 @@ services:
       target: migrate
       args:
         GIT_SHA: ${BE_GIT_SHA:-}
-    image: resume-builder-migrate:${API_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-migrate:${API_TAG:-latest}
     restart: "no"
     mem_limit: 512m
     networks: [default]
@@ -211,7 +211,7 @@ services:
       target: renderer
       args:
         GIT_SHA: ${BE_GIT_SHA_RENDERER:-${BE_GIT_SHA:-}}
-    image: resume-builder-renderer:${RENDERER_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-renderer:${RENDERER_TAG:-latest}
     restart: unless-stopped
     init: false
     mem_limit: 1g
@@ -256,7 +256,7 @@ services:
         NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}
         NEXT_PUBLIC_PDF_GUEST_COPY: ${NEXT_PUBLIC_PDF_GUEST_COPY:-}
         GIT_SHA: ${FE_PRINT_GIT_SHA:-}
-    image: resume-builder-frontend-print:${PRINT_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-frontend-print:${PRINT_TAG:-latest}
     restart: unless-stopped
     init: false
     networks: [render]
@@ -287,7 +287,7 @@ services:
       service: renderer
     profiles: [canary]
     build: !reset null
-    image: resume-builder-renderer:${RENDERER_CANARY_TAG:-font}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-renderer:${RENDERER_CANARY_TAG:-font}
 
   # ---------------- office runner (LibreOffice) ----------------
   office:
@@ -298,7 +298,7 @@ services:
       target: office
       args:
         GIT_SHA: ${BE_GIT_SHA_OFFICE:-${BE_GIT_SHA:-}}
-    image: resume-builder-office:${OFFICE_TAG:-latest}
+    image: ${RB_IMAGE_PREFIX:-resume-builder}-office:${OFFICE_TAG:-latest}
     restart: unless-stopped
     init: false
     # Memory budget (tmpfs pages are charged to this cgroup): 896m = /work 256m + /tmp 32m (worst case,
