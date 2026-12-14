@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { AlignmentType, Document, ExternalHyperlink, ImageRun, Packer, Paragraph, TextRun } from "docx";
+import { AlignmentType, Document, ExternalHyperlink, HeadingLevel, ImageRun, Packer, Paragraph, TextRun } from "docx";
 import { isKnownSamplePhoto } from "./samplePhotos";
 
 export type ExportFormat = "pdf" | "docx" | "txt";
@@ -19,9 +19,31 @@ export function parseExportFormat(raw: unknown): ExportFormat | null {
   return null;
 }
 
-function paragraph(line: string, font: string) {
-  const trimmed = line.trim();
+/**
+ * BUG-1884 / BUG-1885: private-use markers that the DOCX path puts in front of the candidate name (<h1>)
+ * and of each section title (<h2>) before the HTML is flattened to text. docxFromText turns them into
+ * Heading 1 / Heading 2 paragraphs. They never reach a file: they are removed from the text.
+ */
+export const DOCX_NAME_MARK = "\uE001";
+export const DOCX_SECTION_MARK = "\uE002";
+
+function paragraph(rawLine: string, font: string) {
+  // BUG-1884: no paragraph starts with the indentation spaces of the source HTML.
+  let line = rawLine.trim();
+  let level: (typeof HeadingLevel)[keyof typeof HeadingLevel] | undefined;
+  if (line.startsWith(DOCX_NAME_MARK)) {
+    level = HeadingLevel.HEADING_1;
+    line = line.slice(DOCX_NAME_MARK.length).trim();
+  } else if (line.startsWith(DOCX_SECTION_MARK)) {
+    level = HeadingLevel.HEADING_2;
+    line = line.slice(DOCX_SECTION_MARK.length).trim();
+  }
+  const trimmed = line.split(DOCX_NAME_MARK).join("").split(DOCX_SECTION_MARK).join("").trim();
   const heading = /^[A-Z][A-Z0-9\s/&+-]{2,}$/.test(trimmed);
+  if (!trimmed) {
+    // A spacer line: an empty paragraph (not a space) whose paragraph mark has the body size, so the gap is unchanged.
+    return new Paragraph({ spacing: { after: 60 }, run: { font, size: 21 } });
+  }
   if (/^https?:\/\/\S+$/i.test(trimmed) || /^mailto:\S+$/i.test(trimmed)) {
     return new Paragraph({
       spacing: { after: 80 },
@@ -34,8 +56,9 @@ function paragraph(line: string, font: string) {
     });
   }
   return new Paragraph({
+    ...(level ? { heading: level } : {}),
     spacing: { after: heading ? 120 : 60 },
-    children: [new TextRun({ text: line || " ", bold: heading, font, size: heading ? 24 : 21 })],
+    children: [new TextRun({ text: trimmed, bold: heading, font, size: heading ? 24 : 21 })],
   });
 }
 
@@ -104,7 +127,14 @@ export async function docxFromText(
 ): Promise<Buffer> {
   const letter = options.pageSize === "US Letter";
   const font = options.fontFamily || "Calibri";
+  // BUG-1885: Heading 1 (name) and Heading 2 (section titles) are real styles, set to look like the body text
+  // exactly as before: same font and size, black, no extra spacing. The run formatting stays as it was.
+  const headingStyle = (outlineLevel: number) => ({
+    run: { font, size: 21, bold: false, italics: false, color: "000000" },
+    paragraph: { spacing: { before: 0, after: 60 }, keepNext: false, keepLines: false, outlineLevel },
+  });
   const file = new Document({
+    styles: { default: { heading1: headingStyle(0), heading2: headingStyle(1) } },
     sections: [
       {
         properties: {

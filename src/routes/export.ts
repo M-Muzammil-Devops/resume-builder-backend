@@ -13,6 +13,8 @@ import { tooLongError } from "./resumes";
 import {
   EXPORT_MIME,
   PrintRenderError,
+  DOCX_NAME_MARK,
+  DOCX_SECTION_MARK,
   docxFromText,
   loadDocxPhoto,
   exportErrorBody,
@@ -21,7 +23,7 @@ import {
 } from "../lib/exportFormats";
 import { adminGuard, adminOf } from "../lib/adminAuth";
 import { auditAdmin } from "../lib/adminAudit";
-import { exportLimitFor, exportPlanOf, getExportSettings, startOfUtcMonth, type ExportSettings } from "../lib/exportSettings";
+import { exportLimitFor, exportLimitMessage, exportPlanOf, getExportSettings, startOfUtcMonth, type ExportSettings } from "../lib/exportSettings";
 import { DEFAULT_ADMIN_SETTINGS, getAdminSettings } from "../lib/appSettings";
 import { sectionLimitDecision, type SectionLimitBody } from "../lib/sectionGate";
 
@@ -77,6 +79,22 @@ export function htmlToPlain(html: string) {
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * BUG-1884 / BUG-1885: plain text for the DOCX. Same text as TXT, except that the document <head> (its
+ * <title> is the internal resume title, not the candidate) is left out, and the candidate name (<h1>) and
+ * each section title (<h2>) carry a marker so docxFromText can give them Heading 1 / Heading 2.
+ */
+export function docxTextOf(html: string): string {
+  const marked = html
+    // The markers are private-use characters; a resume that happens to contain one must not turn into a heading.
+    .replace(new RegExp("[" + DOCX_NAME_MARK + DOCX_SECTION_MARK + "]", "g"), "")
+    .replace(/<head[\s\S]*?<\/head>/i, "")
+    .replace(/<title[\s\S]*?<\/title>/gi, "")
+    .replace(/(<h1\b[^>]*>)/gi, (m) => m + DOCX_NAME_MARK)
+    .replace(/(<h2\b[^>]*>)/gi, (m) => m + DOCX_SECTION_MARK);
+  return htmlToPlain(marked);
 }
 
 type AnySec = Record<string, unknown>;
@@ -667,7 +685,7 @@ async function exportLimitError(user: { userId: string; role?: string }, setting
     const used = await prisma.exportEvent.count({
       where: { userId: user.userId, format: "pdf", createdAt: { gte: startOfUtcMonth() } },
     });
-    return used >= limit ? `You have reached this month's limit of ${limit} PDF downloads on your plan.` : null;
+    return used >= limit ? exportLimitMessage(limit) : null;
   } catch {
     return null;
   }
@@ -781,7 +799,7 @@ export async function exportRoutes(app: FastifyInstance) {
     }
     const fontFamily = (design as { fontFamily?: string } | null)?.fontFamily;
     const photo = await docxPhotoFromHtml(html);
-    const buffer = await docxFromText(text, { pageSize: pageSizeOf(design), fontFamily, photo });
+    const buffer = await docxFromText(docxTextOf(html), { pageSize: pageSizeOf(design), fontFamily, photo });
     return reply
       .header("Content-Type", EXPORT_MIME.docx)
       .header("Content-Disposition", `attachment; filename="${baseName}.docx"; filename*=UTF-8''${encoded}.docx`)
