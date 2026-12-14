@@ -55,7 +55,7 @@ rb_ctr() {
 rb_data_fingerprint() {
   local c
   for c in "$DB_CONTAINER" "$REDIS_CONTAINER"; do
-    printf '%s=%s ' "$c" "$(docker inspect -f '{{printf "%.12s" .Id}}${{.State.StartedAt}}' "$c" 2>/dev/null || echo missing)"
+    printf '%s=%s ' "$c" "$(docker inspect -f '{{printf "%.12s" .Id}}@{{.State.StartedAt}}' "$c" 2>/dev/null || echo missing)"
   done
 }
 
