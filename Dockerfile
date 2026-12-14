@@ -137,7 +137,7 @@ CMD ["true"]
 # google-chrome-stable 158.0.8127.36 (the old image installed that full Chrome deb + GTK/Mesa/LLVM it never used).
 # puppeteer-core launches it with the same flags (headless, --no-sandbox ...). CfT keeps every version, so the pin is exact;
 # the build FAILS if the binary's major != CHROME_MAJOR. To move on: bump CHROME_VERSION/CHROME_MAJOR, rebuild, parity run.
-# /usr/bin/google-chrome-stable stays as a symlink so anything that names the old path keeps working.
+# /usr/bin/google-chrome-stable stays as a symlink (to the launcher) so anything that names the old path keeps working.
 FROM base AS renderer
 ARG CHROME_VERSION=158.0.8127.36
 ARG CHROME_MAJOR=158
@@ -154,7 +154,7 @@ RUN apt-get update \
  && curl -fsSL -o /tmp/chs.zip \
       "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-headless-shell-linux64.zip" \
  && unzip -q /tmp/chs.zip -d /opt && mv /opt/chrome-headless-shell-linux64 /opt/chrome-headless-shell && rm -f /tmp/chs.zip \
- && ln -s /opt/chrome-headless-shell/chrome-headless-shell /usr/bin/google-chrome-stable \
+ && ln -s /usr/local/bin/chrome-wrapper /usr/bin/google-chrome-stable \
  && ! ldd /opt/chrome-headless-shell/chrome-headless-shell | grep -q 'not found' \
  && got="$(/opt/chrome-headless-shell/chrome-headless-shell --version | grep -oE '[0-9]+' | head -1)" \
  && { [ "$got" = "${CHROME_MAJOR}" ] || { echo "Chrome major $got != pinned ${CHROME_MAJOR}"; exit 1; }; } \
@@ -163,11 +163,12 @@ RUN apt-get update \
  && fc-cache -f && fc-list : family | cut -d, -f1 | sort -u > /usr/share/rb-font-families.txt \
  && grep -qx 'Noto Naskh Arabic' /usr/share/rb-font-families.txt \
  && groupadd -g 10001 rb && useradd -u 10001 -g rb -d /tmp -s /usr/sbin/nologin rb
+COPY --chmod=0755 docker/chrome-wrapper.sh /usr/local/bin/chrome-wrapper
 WORKDIR /app
 ENV RENDERER_HOST=0.0.0.0 \
     RENDERER_PORT=4100 \
-    PUPPETEER_EXECUTABLE_PATH=/opt/chrome-headless-shell/chrome-headless-shell \
-    CHROME_PATH=/opt/chrome-headless-shell/chrome-headless-shell \
+    PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/chrome-wrapper \
+    CHROME_PATH=/usr/local/bin/chrome-wrapper \
     FONTS_DIR=/srv/fonts \
     HOME=/tmp \
     SHUTDOWN_TIMEOUT_MS=25000 \
