@@ -25,13 +25,12 @@ deploy/stack/
   .env.example                 -> <base>/stack/.env          (secrets, never in git)
   services.env.example         -> <base>/stack/services.env  (secrets, never in git)
   nginx/                       site template, bootstrap site, conf.d (incl. the SSR API listener template), snippets
-  legacy/                      rollback path until adoption only (delete afterwards)
 ```
 
 ## Files
 - docker-compose.yml - APP stack: frontend A/B, api A/B, migrate (profile tools), renderer, frontend-print, office (+ canary). Project RB_PROJECT (default cvotter). NO postgres/redis, no depends_on on them, all networks external.
 - docker-compose.data.yml - postgres + redis ONLY, project RB_DATA_PROJECT (default cvotter-data). Same settings as the live rb-db-postgres/rb-redis; external volumes resume-builder_pgdata/redisdata and network resume-builder_default. The images are pinned by digest (the digest of the image the live containers run), so a later pull of the tag cannot change the engine; bump the digest deliberately.
-- legacy/ - ONLY the rollback path until adoption: docker-compose.rb-slim.yml, the compose of the live project **rb-slim** (name rb-slim, no postgres/redis/frontends, external db network): running it without -p cannot touch the database. See legacy/README.md; delete the folder after adoption.
+- (legacy/ - the pre-adoption rb-slim compose and its README - was removed after the 2026-12-14 cutover; it is in git history before this commit.)
 - stack-lib.sh - rb_load_layout, rb_guard, rb_up, rb_data_ready, rb_data_fingerprint, rb_ctr_fingerprint, rb_ssr_ready, rb_adopt_pending.
 - setup-server.sh - explicit opt-in steps with --dry-run (see --help). Default preset --adopt: checkout,env,layout,dirs,geoip,check. Refuses a base dir (and the stack/backend/frontend/geoip dirs derived from it) that is, lies inside or contains ~ (home), ~/zdt, ~/resume-builder-backend, ~/resume-builder-frontend, ~/cvotter-stack or the live uploads dir ~/resume-builder-data (symlinks resolved). --data-dir may BE ~/resume-builder-data (the live server keeps its uploads there) but never ~, nor inside or containing the code locations; --sign-dir follows the base-dir rule.
 - adopt.sh - moves running containers into the new project one at a time (see below).

@@ -48,8 +48,9 @@
 #           all come from layout.env; compose = deploy/stack/docker-compose.yml of THIS repo; every "up" goes through
 #           stack-lib.sh rb_up (refuses if the app config could touch db/redis; checks db/redis id+StartedAt before/after).
 #   live    the legacy rb-slim layout: when $STACK_DIR/stageD.vars exists (default ~/cvotter-stack) it is sourced (project
-#           rb-slim, deploy/stack/legacy/docker-compose.rb-slim.yml). Kept only as the rollback path until adoption.
-# Compose file: the repo's deploy/stack/docker-compose.yml (live layout: deploy/stack/legacy/docker-compose.rb-slim.yml, project
+#           rb-slim, deploy/stack/legacy/docker-compose.rb-slim.yml). DORMANT: the live server was adopted on 2026-12-14 and
+#           deploy/stack/legacy/ was removed, so this layout only works if STACK_COMPOSE points at a compose file.
+# Compose file: the repo's deploy/stack/docker-compose.yml (old live layout: deploy/stack/legacy/docker-compose.rb-slim.yml, removed, project
 # rb-slim; STACK_COMPOSE overrides the path). Pre-flight (the SAME in --dry-run): docker compose config must resolve every service to
 # the planned <build dir>/Dockerfile, the stage + helper files must exist in the tree; a failing check makes --dry-run exit 1.
 # Containers: be-api-a (:$API_A_PORT), be-api-b (:$API_B_PORT), be-renderer, be-office, fe-print.
@@ -93,7 +94,7 @@ else
     . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
     STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/legacy/docker-compose.rb-slim.yml}
     [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found" >&2; exit 1; }
-    # project rb-slim (the legacy compose names it, no db/redis in it; delete deploy/stack/legacy/ after adoption)
+    # project rb-slim (the legacy compose names it, no db/redis in it; deploy/stack/legacy/ is removed: set STACK_COMPOSE)
     C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE")
   else
     echo "ERROR: no layout: neither $RB_LAYOUT (run deploy/stack/setup-server.sh) nor $STACK_DIR/stageD.vars (legacy)" >&2; exit 1
