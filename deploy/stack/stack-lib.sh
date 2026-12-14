@@ -24,10 +24,13 @@ rb_load_layout() {
   set +a
   for k in RB_PROJECT RB_BASE_DIR STACK_DIR BACKEND_DIR FRONTEND_DIR FRONTEND_PRINT_DIR DATA_DIR SIGN_DIR GEOIP_DIR \
            ENV_FILE SERVICES_ENV DB_NETWORK RENDER_NETWORK OFFICE_NETWORK DB_CONTAINER REDIS_CONTAINER \
-           API_A_PORT API_B_PORT FE_A_PORT FE_B_PORT RB_DATA_PROJECT; do
+           API_A_PORT API_B_PORT FE_A_PORT FE_B_PORT RB_DATA_PROJECT SSR_API_PORT BACKEND_INTERNAL_URL; do
     [[ -n ${!k:-} ]] || { echo "ERROR: $k is not set in $f" >&2; return 1; }
   done
   CTR_PREFIX=${CTR_PREFIX:-}; export CTR_PREFIX
+  case $BACKEND_INTERNAL_URL in
+    *":$API_A_PORT"|*":$API_A_PORT/"|*":$API_B_PORT"|*":$API_B_PORT/") echo "WARNING: BACKEND_INTERNAL_URL=$BACKEND_INTERNAL_URL is a single api replica: the frontends' SSR errors while it is replaced (use the nginx loopback listener, SSR_API_PORT)" >&2 ;;
+  esac
   RB_LAYOUT_FILE=$f
   RB_COMPOSE_FILE=${RB_COMPOSE_FILE:-$BACKEND_DIR/deploy/stack/docker-compose.yml}
   RB_DATA_COMPOSE_FILE=${RB_DATA_COMPOSE_FILE:-$BACKEND_DIR/deploy/stack/docker-compose.data.yml}
@@ -73,29 +76,58 @@ rb_data_ready() {
 }
 
 # rb_guard: refuse when the app compose config could touch db/redis. Checks (all profiles enabled):
-#   no service named postgres/redis, no container_name equal to DB_CONTAINER/REDIS_CONTAINER, no depends_on on them,
-#   no mount of the db/redis volumes, and the app project is not the compose project that owns the db/redis containers.
+#   - a service named postgres/redis, or one that uses a postgres/redis/valkey/keydb IMAGE under any name
+#   - a container_name equal to DB_CONTAINER/REDIS_CONTAINER, volumes_from them, network_mode container:<them>
+#   - depends_on on them
+#   - a mount of their data: the named volumes, a bind mount whose source is (inside / above) the db/redis volume directories
+#     (/var/lib/docker/volumes/<volume>, the volumes' real mountpoints, the sources the running db/redis containers mount),
+#     a named volume whose driver_opts device points there
+#   - the app project is the compose project that owns the db/redis containers
 rb_guard() {
-  local cfg out dbproj rproj
+  local cfg out dbproj rproj v c mp prot=""
   cfg=$("${RB_C[@]}" --profile '*' config --format json 2>/dev/null) || { echo "ERROR: docker compose config failed for $RB_COMPOSE_FILE" >&2; return 1; }
-  out=$(RB_CFG=$cfg python3 - "$DB_CONTAINER" "$REDIS_CONTAINER" "${PGDATA_VOLUME:-resume-builder_pgdata}" "${REDISDATA_VOLUME:-resume-builder_redisdata}" <<'PY'
-import json, os, sys
+  for v in "${PGDATA_VOLUME:-resume-builder_pgdata}" "${REDISDATA_VOLUME:-resume-builder_redisdata}"; do
+    prot+=$'\n'"/var/lib/docker/volumes/$v"
+    mp=$(docker volume inspect -f '{{.Mountpoint}}' "$v" 2>/dev/null || true); [[ -z $mp ]] || prot+=$'\n'"$mp"
+  done
+  for c in "$DB_CONTAINER" "$REDIS_CONTAINER"; do
+    mp=$(docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$c" 2>/dev/null || true); [[ -z $mp ]] || prot+=$'\n'"$mp"
+  done
+  out=$(RB_CFG=$cfg RB_PROT=$prot python3 - "$DB_CONTAINER" "$REDIS_CONTAINER" "${PGDATA_VOLUME:-resume-builder_pgdata}" "${REDISDATA_VOLUME:-resume-builder_redisdata}" <<'PY'
+import json, os, re, sys
 db, rd, pv, rv = sys.argv[1:5]
 c = json.loads(os.environ["RB_CFG"])
+prot = [os.path.realpath(p) for p in os.environ.get("RB_PROT", "").split("\n") if p.strip()]
 bad = []
 vols = c.get("volumes") or {}
 def volname(k):
     v = vols.get(k) or {}
     return v.get("name") or k
+def touches(path):
+    p = os.path.realpath(path or "")
+    if not p: return False
+    q = p.rstrip("/") + "/"
+    return any(p == x or p.startswith(x.rstrip("/") + "/") or x.startswith(q) for x in prot)
+IMG = re.compile(r"(^|[/_-])(postgres|postgresql|redis|valkey|keydb)([:@_.-]|$)", re.I)
 for name, s in (c.get("services") or {}).items():
     if name in ("postgres", "redis"): bad.append("service " + name)
+    img = (s.get("image") or "").split("@")[0]
+    if IMG.search(img): bad.append(name + " uses the db/redis image " + img)
     if s.get("container_name") in (db, rd): bad.append(name + " container_name " + s["container_name"])
     for d in (s.get("depends_on") or {}):
         if d in ("postgres", "redis"): bad.append(name + " depends_on " + d)
+    for vf in s.get("volumes_from") or []:
+        if db in vf or rd in vf or vf.split(":")[0] in ("postgres", "redis"): bad.append(name + " volumes_from " + vf)
+    nm = s.get("network_mode") or ""
+    if nm.startswith("container:") and (db in nm or rd in nm): bad.append(name + " network_mode " + nm)
     for m in s.get("volumes") or []:
         src = m.get("source", "")
-        if m.get("type") == "volume" and (volname(src) in (pv, rv) or src in ("pgdata", "redisdata")):
-            bad.append(name + " mounts " + src)
+        if m.get("type") == "volume":
+            if volname(src) in (pv, rv) or src in ("pgdata", "redisdata"): bad.append(name + " mounts the volume " + src)
+            dev = ((vols.get(src) or {}).get("driver_opts") or {}).get("device", "")
+            if dev and touches(dev): bad.append(name + " mounts volume " + src + " bound to " + dev)
+        elif m.get("type") == "bind" and touches(src):
+            bad.append(name + " bind-mounts " + src + " (db/redis data)")
 print("\n".join(bad))
 PY
 ) || { echo "ERROR: guard check failed to run" >&2; return 1; }
@@ -106,6 +138,19 @@ PY
     echo "REFUSED: app project '$RB_PROJECT' is the compose project that owns $DB_CONTAINER/$REDIS_CONTAINER; pick another RB_PROJECT" >&2; return 1
   fi
   return 0
+}
+
+# rb_ssr_ready: the API URL the frontends use for server-side calls (the nginx loopback listener) answers /health 200.
+rb_ssr_ready() { local c; c=$(curl -s -o /dev/null --max-time 5 -w '%{http_code}' "$BACKEND_INTERNAL_URL/health" || true); [[ $c == 200 ]]; }
+
+# rb_adopt_pending: "<service>:<phase>" for every adoption the journal (adopt.sh) shows as interrupted. Deploys refuse then.
+rb_adopt_pending() {
+  local f ph
+  for f in "$STACK_DIR"/run/adopt-state/*.state; do
+    [[ -f $f ]] || continue
+    ph=$(sed -n 's/^S_PHASE=//p' "$f")
+    [[ -z $ph || $ph == "done" ]] || echo "$(basename "$f" .state):$ph"
+  done
 }
 
 # rb_up [--dry] [--force-recreate] SERVICE...: guarded "up -d --no-deps --no-build" of app services only.
