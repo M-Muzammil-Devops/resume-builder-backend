@@ -4,7 +4,8 @@
 # Kept apart from the app stack (docker-compose.yml) so that no app deploy can ever create, recreate, start or stop
 # the database or redis. The app reaches them over the external network DB_NETWORK by the aliases postgres / redis.
 #
-# Settings are IDENTICAL to the live containers rb-db-postgres / rb-redis (2026-12-14): image, command, limits,
+# Settings are IDENTICAL to the live containers rb-db-postgres / rb-redis (2026-12-14): image (pinned by digest, so a
+# later pull of the tag can never change the database engine; bump the digest deliberately), command, limits,
 # healthchecks, loopback ports 5432/6379, volumes resume-builder_pgdata / resume-builder_redisdata, network
 # resume-builder_default. Volumes and network are EXTERNAL here (created once by setup-server.sh --steps networks,data
 # on a fresh server; on the live server they already exist), so even "down -v" on this project can never delete data.
@@ -39,7 +40,7 @@ volumes:
 services:
   postgres:
     container_name: ${DB_CONTAINER:?DB_CONTAINER must be set (layout.env)}
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d   # pinned: the digest of the image rb-db-postgres runs (2026-12-14)
     restart: unless-stopped
     command: [postgres, -c, shared_buffers=64MB, -c, max_connections=20, -c, work_mem=4MB,
               -c, effective_cache_size=512MB, -c, maintenance_work_mem=32MB]
@@ -64,7 +65,7 @@ services:
 
   redis:
     container_name: ${REDIS_CONTAINER:?REDIS_CONTAINER must be set (layout.env)}
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe   # pinned: the digest of the image rb-redis runs (2026-12-14)
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
