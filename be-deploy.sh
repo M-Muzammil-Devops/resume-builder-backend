@@ -16,10 +16,14 @@
 #
 # Usage:
 #   ~/resume-builder-backend/be-deploy.sh [--no-build] [--skip-migrate] [--b-only] [--renderer-ref REF] [--office-ref REF]
-#                                         [--follow-ref] [--tooling-ref REF] <api|print|renderer|office|all>
-#   ~/resume-builder-backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag :prev (or --to TAG, e.g.
-#                keep-rollback-20261214) -> :latest and roll (no build). Without :prev the newest keep-rollback-* tag is used; a service
-#                with no rollback point is skipped with a warning (nothing is rolled for it).
+#                                         [--print-ref REF] [--follow-ref] [--tooling-ref REF] <api|print|renderer|office|all>
+#                print (fe-print) stays at the sha the running fe-print reports (/app/public/version.json) unless --print-ref REF;
+#                --follow-ref = renderer, office AND print follow BE_REF / FE_REF
+#   ~/resume-builder-backend/be-deploy.sh --rollback [--to TAG] <api|print|renderer|office|all>  retag one CONSISTENT rollback
+#                point -> :latest and roll (no build). Without --to: the first of :prev, then keep-rollback-* (newest name first) that
+#                exists for EVERY selected service and has the same OS base (debian codename / alpine) as the running image; if none
+#                exists the rollback is REFUSED (exit 1, also in --dry-run) and the available tags are listed. --to TAG uses exactly
+#                that tag (any base); services without it are NOT rolled (loud warning).
 #   ~/resume-builder-backend/be-deploy.sh --cleanup-only [--dry-run]
 #   --dry-run   with any mode: print every command it WOULD run (git archive, docker tag/build/up, migrate) and change nothing;
 #               the pre-flight checks (Dockerfile + helpers) run for real, exit code 1 when one of them fails
@@ -52,6 +56,7 @@ BE_REF=${BE_REF:-}                    # default: the branch checked out in the b
 FE_REF=${FE_REF:-}                    # default: the branch checked out in the frontend repo
 RENDERER_REF=${RENDERER_REF:-live}    # live (keep the running sha) | follow (= BE_REF) | any ref/sha
 OFFICE_REF=${OFFICE_REF:-live}
+PRINT_REF=${PRINT_REF:-live}          # fe-print: live (keep the running sha) | follow (= FE_REF) | any frontend ref/sha
 TOOLING_REF=${TOOLING_REF:-}          # Dockerfile/.dockerignore/docker/ source for app refs older than the repo Dockerfile
 HEALTH_WAIT=${HEALTH_WAIT:-120}
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -110,7 +115,8 @@ while (( $# )); do
     --renderer-ref) (( $# )) || die "--renderer-ref needs a ref"; RENDERER_REF=$1; shift ;;
     --office-ref) (( $# )) || die "--office-ref needs a ref"; OFFICE_REF=$1; shift ;;
     --tooling-ref) (( $# )) || die "--tooling-ref needs a ref"; TOOLING_REF=$1; shift ;;
-    --follow-ref) RENDERER_REF=follow; OFFICE_REF=follow ;;
+    --follow-ref) RENDERER_REF=follow; OFFICE_REF=follow; PRINT_REF=follow ;;
+    --print-ref) (( $# )) || die "--print-ref needs a ref"; PRINT_REF=$1; shift ;;
     --to) (( $# )) || die "--to needs a tag (e.g. keep-rollback-20261214)"; ROLLBACK_TAG=$1; shift ;;
     api|print|renderer|office|all) TARGET=$a ;;
     *) die "unknown argument $a (see the header of this script)" ;;
@@ -328,7 +334,23 @@ build_list() { # service names -> compose services to build (BUILD_LIST) and the
 # Plan + pre-flight, before anything is tagged or exported (same code in --dry-run and a real run).
 preflight_build() { # service names
   build_list "$@"
+  if [[ " ${BUILD_LIST[*]} " == *" frontend-print "* ]]; then plan_print; fi
   if (( ${#BACKEND_LIST[@]} )); then plan_backend "${BACKEND_LIST[@]}"; check_build_inputs "${BACKEND_LIST[@]}"; fi
+}
+# fe-print app ref: the sha the running fe-print reports, unless --print-ref / --follow-ref. Sets PRINT_BUILD_REF.
+plan_print() {
+  local v why
+  case $PRINT_REF in
+    follow) v=$FE_REF; why="follows FE_REF" ;;
+    live)   v=$(docker exec fe-print cat /app/public/version.json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)
+            if [[ -n $v ]]; then why="live: kept at the version.json sha of fe-print"
+            else v=$FE_REF; why="no running fe-print to read: FE_REF"; warn "print: cannot read the live fe-print version.json, using FE_REF $FE_REF"; fi ;;
+    *)      v=$PRINT_REF; why="explicit ref" ;;
+  esac
+  local sha
+  sha=$(git -C "$FRONTEND_REPO" rev-parse --verify --quiet "$v^{commit}") || die "$FRONTEND_REPO: print ref '$v' not found"
+  PRINT_BUILD_REF=$v
+  log "plan frontend-print: app ${sha:0:7} ($why)"
 }
 
 do_build() { # service names (preflight_build ran already)
@@ -337,7 +359,7 @@ do_build() { # service names (preflight_build ran already)
   (( DRY )) || mkdir -p "$BUILD_ROOT"
   if [[ " ${list[*]} " == *" frontend-print "* ]]; then
     [[ $PRINT_MODE == http ]] || die "print is built only in PRINT_MODE=http (netns uses the public frontend image)"
-    export_ref "$FRONTEND_REPO" "$FE_REF" frontend; FRONTEND_PRINT_DIR=$EXPORT_DIR; FE_PRINT_GIT_SHA=$EXPORT_SHA
+    export_ref "$FRONTEND_REPO" "${PRINT_BUILD_REF:-$FE_REF}" frontend; FRONTEND_PRINT_DIR=$EXPORT_DIR; FE_PRINT_GIT_SHA=$EXPORT_SHA
     export FRONTEND_PRINT_DIR FE_PRINT_GIT_SHA
     log "print view from $FRONTEND_PRINT_DIR @ ${FE_PRINT_GIT_SHA:0:7}"
   fi
@@ -346,27 +368,45 @@ do_build() { # service names (preflight_build ran already)
   run "${C[@]}" --profile tools build "${list[@]}"
 }
 
-# Rollback point of an image: --to TAG if given, else :prev, else the newest keep-rollback-* tag. Prints the tag (nothing if none).
-rollback_src() { # image
-  local img=$1 t
-  if [[ -n $ROLLBACK_TAG ]]; then docker image inspect "$img:$ROLLBACK_TAG" >/dev/null 2>&1 && echo "$ROLLBACK_TAG"; return 0; fi
-  if docker image inspect "$img:prev" >/dev/null 2>&1; then echo prev; return 0; fi
-  t=$(docker images --format '{{.CreatedAt}}|{{.Tag}}' "$img" 2>/dev/null | grep -E '\|keep-rollback-' | sort -r | head -1 | cut -d'|' -f2 || true)
-  [[ -n $t ]] && echo "$t"
+# --- rollback: one consistent tag for every selected service ---
+main_image() { case $1 in api) echo resume-builder-api ;; renderer) echo resume-builder-renderer ;; office) echo resume-builder-office ;; print) echo resume-builder-frontend-print ;; esac; }
+# OS base of an image from its layer history: debian codename (trixie, bookworm, ...) or alpine-<version>; empty if unknown
+os_of() { docker history --no-trunc --format '{{.CreatedBy}}' "$1" 2>/dev/null | grep -oE "out/ '[a-z]+'|alpine-minirootfs-[0-9]+[.][0-9]+" | head -1 | tr -d "'" | sed 's#^out/ ##' || true; }
+img_desc() { docker image inspect -f '{{.Id}} {{.Created}}' "$1" 2>/dev/null | awk '{print substr($1,8,12), "created", substr($2,1,16) "Z"}'; }
+# Sets RB_TAG to the first candidate (prev, then keep-rollback-* newest name first) present for ALL services with the running OS base.
+choose_rollback_tag() { # services...
+  local t s img cur ok cands
+  RB_TAG=""
+  cands="prev $(for s in "$@"; do docker images --format '{{.Tag}}' "$(main_image "$s")" 2>/dev/null; done | { grep -E '^keep-rollback-' || true; } | sort -u -r | tr '\n' ' ')"
+  for t in $cands; do
+    ok=1
+    for s in "$@"; do
+      img=$(main_image "$s")
+      if [[ -z $(id_of "$img:$t") ]]; then ok=0; break; fi
+      cur=$(running_image "$s"); [[ -n $cur ]] || cur=$img:latest
+      if [[ $(os_of "$img:$t") != "$(os_of "$cur")" ]]; then
+        warn "candidate :$t skipped: $img:$t is on '$(os_of "$img:$t")', the running $s on '$(os_of "$cur")' (name it with --to to force)"; ok=0; break
+      fi
+    done
+    if (( ok )); then RB_TAG=$t; return 0; fi
+  done
   return 0
 }
-# Retags the rollback point(s) of one service as :latest. Returns 1 (and changes nothing) when the service's main image has none.
-do_rollback_tags() { # service
-  local img src first=1 plan=()
-  for img in $(images_for "$1"); do
-    src=$(rollback_src "$img")
-    if [[ -z $src ]]; then
-      (( first )) && { warn "$1: no rollback point for $img (no :prev, no keep-rollback-* tag${ROLLBACK_TAG:+, no :$ROLLBACK_TAG}); $1 is skipped"; return 1; }
-      warn "$img: no rollback point; left as it is"; first=0; continue
-    fi
-    first=0; plan+=("$img:$src")
+list_rollback_points() { # services...
+  local s img t
+  for s in "$@"; do
+    img=$(main_image "$s")
+    log "  $s ($img): $(docker images --format '{{.Tag}}' "$img" 2>/dev/null | grep -E '^(prev|rollback-[12]|keep-)' | tr '\n' ' ' || true)"
   done
-  for img in "${plan[@]}"; do run docker tag "$img" "${img%%:*}:latest"; log "${img%%:*}: :${img##*:} -> :latest"; done
+}
+# Retags image(s) of one service from :$RB_TAG to :latest (migrate: only if it has the tag).
+do_rollback_tags() { # service
+  local img
+  for img in $(images_for "$1"); do
+    if [[ -z $(id_of "$img:$RB_TAG") ]]; then warn "$img has no :$RB_TAG: left as it is"; continue; fi
+    log "$img: :$RB_TAG ($(img_desc "$img:$RB_TAG"), $(os_of "$img:$RB_TAG")) -> :latest"
+    run docker tag "$img:$RB_TAG" "$img:latest"
+  done
 }
 
 roll_api() {
@@ -446,10 +486,27 @@ log "layout=$LAYOUT mode=$MODE services=${SVCS[*]} env=$ENV_FILE before: A=$(htt
 case $MODE in
   build)    preflight_build "${SVCS[@]}"
             for s in "${SVCS[@]}"; do tag_prev "$s"; done; do_build "${SVCS[@]}" ;;
-  rollback) RB=(); for s in "${SVCS[@]}"; do do_rollback_tags "$s" && RB+=("$s"); done
+  rollback) RB=()
+            if [[ -n $ROLLBACK_TAG ]]; then
+              RB_TAG=$ROLLBACK_TAG
+              for s in "${SVCS[@]}"; do
+                if [[ -n $(id_of "$(main_image "$s"):$RB_TAG") ]]; then RB+=("$s")
+                else warn "!!! $s has no :$RB_TAG: $s is NOT rolled back and keeps its current image (versions will be MIXED)"; fi
+              done
+            else
+              choose_rollback_tag "${SVCS[@]}"
+              if [[ -z $RB_TAG ]]; then
+                log "REFUSED: no rollback tag (:prev or keep-rollback-*) exists for ALL of: ${SVCS[*]} (with the same OS base as the running images). Nothing was changed."
+                log "available per service (roll back fewer services, or name one with --to TAG):"
+                list_rollback_points "${SVCS[@]}"
+                exit 1
+              fi
+              RB=("${SVCS[@]}")
+            fi
+            if (( ${#RB[@]} == 0 )); then log "nothing to roll back: none of ${SVCS[*]} has :$RB_TAG. Nothing was changed."; exit 1; fi
+            for s in "${RB[@]}"; do do_rollback_tags "$s"; done
             SVCS=("${RB[@]}")
-            if (( ${#SVCS[@]} == 0 )); then log "nothing to roll back: none of the requested services has a rollback point"; (( DRY )) && exit 0; exit 1; fi
-            log "rolling back: ${SVCS[*]}" ;;
+            log "rolling back ${SVCS[*]} to :$RB_TAG" ;;
   nobuild)  : ;;
 esac
 

@@ -31,9 +31,13 @@ Updates afterwards (nothing else to configure; no `stageD.vars` needed):
     git -C ~/resume-builder-backend pull; git -C ~/resume-builder-frontend pull   # the scripts never pull: fetch new commits first
     ~/resume-builder-backend/be-deploy.sh --dry-run all            # preview: same checks as a real run, changes nothing
     ~/resume-builder-backend/be-deploy.sh all                      # build + roll api / print / renderer / office
-    ~/resume-builder-backend/be-deploy.sh --rollback all           # :prev (or newest keep-rollback-*) -> :latest; services without one are skipped
+    ~/resume-builder-backend/be-deploy.sh --rollback all           # one tag (:prev, else newest keep-rollback-*) present for ALL services, else refused
     ~/resume-builder-frontend/fe-deploy.sh --dry-run               # preview of the whole frontend flow
     ~/resume-builder-frontend/fe-deploy.sh                         # build + roll fe-a, then fe-b
+
+Rollback always uses ONE tag for every selected service (same OS base as the running image); if none fits it is refused and the
+available tags are listed. `--rollback --to TAG` forces a tag (services without it are not rolled, with a loud warning).
+fe-print, like renderer and office, stays at the sha the running container reports unless `--print-ref REF` or `--follow-ref`.
 
 Refs: `be-deploy.sh` builds a git archive of `BE_REF` / `FE_REF`, which default to the branch checked out in each repo (so a server set up
 with `setup-server.sh --branch X` deploys `X`); set `BE_REF=` / `FE_REF=` to deploy another ref. `fe-deploy.sh` builds the frontend working tree.
