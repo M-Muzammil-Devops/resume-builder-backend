@@ -10,8 +10,9 @@
 #   --layout      default: <this repo>/../stack/layout.env (setup-server.sh writes it)
 #   --fail-gate   TEST ONLY: force the health gate of SVC to fail (proves the auto-restore)
 #   --remove-old  after ALL services passed, delete the stopped *-pre-adopt-* containers (default: keep them for --restore)
-#   --restore     undo a finished adoption of SERVICE: stop the new container (renamed *-reverted-<ts>, kept),
-#                 rename the newest *-pre-adopt-* back, restore its restart policy, start it, gate it
+#   --restore     undo a finished adoption of SERVICE: the newest *-pre-adopt-* container is renamed back, its restart
+#                 policy restored and started (swap: after the adopted one is stopped; overlap: before), then the adopted
+#                 container is REMOVED (logs saved; a stopped leftover would be re-used by the next compose "up")
 #
 # Per service (container names are fixed, so old and new cannot both hold the name):
 #   preflight  the container exists and is not yet in project RB_PROJECT (else: skipped, already adopted); its image id
@@ -30,7 +31,7 @@
 #          old sha; renderer html->PDF (%PDF) via api; office DOCX->PDF (%PDF) via api; frontend-print /robots.txt 200 +
 #          version.json sha = old sha via api. Old vs new runtime config is diffed (env values hashed) into the log dir.
 #   db/redis: container id + StartedAt are compared before and after every step (any change = FATAL, stop).
-# Logs: $STACK_DIR/logs/adopt-<ts>/
+# Logs: $STACK_DIR/logs/adopt-<ts>/   Lock + scratch: $STACK_DIR/run/
 # =============================================================================
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -62,8 +63,10 @@ TS=$(date +%Y%m%d-%H%M%S)
 LOGDIR=$STACK_DIR/logs/adopt-$TS
 log() { echo "[$(TZ=Asia/Karachi date '+%F %T PKT')] $*"; [[ -d $LOGDIR ]] && echo "[$(date '+%F %T')] $*" >> "$LOGDIR/adopt.log"; return 0; }
 die() { log "ERROR: $*"; exit 1; }
+RUN_DIR=$STACK_DIR/run          # locks + scratch files (no /tmp dependencies)
+mkdir -p "$RUN_DIR"
 (( DRY )) || { mkdir -p "$LOGDIR"; chmod 700 "$LOGDIR"; }
-exec 9>"/tmp/rb-adopt-$RB_PROJECT.lock"; flock -n 9 || die "another adopt.sh for $RB_PROJECT is running"
+exec 9>"$RUN_DIR/adopt.lock"; flock -n 9 || die "another adopt.sh for $RB_PROJECT is running"
 
 is_swap() { case $1 in api|api-b|frontend|frontend-b) return 0 ;; *) return 1 ;; esac; }
 port_of() { case $1 in api) echo "$API_A_PORT" ;; api-b) echo "$API_B_PORT" ;; frontend) echo "$FE_A_PORT" ;; frontend-b) echo "$FE_B_PORT" ;; esac; }
@@ -105,7 +108,7 @@ wait_healthy() { # ctr timeout
 SMOKE_DOCX=""
 make_docx() {
   [[ -n $SMOKE_DOCX ]] && return 0
-  SMOKE_DOCX=$(mktemp --suffix=.docx)
+  SMOKE_DOCX=$RUN_DIR/adopt-smoke.docx
   python3 - "$SMOKE_DOCX" <<'PY'
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED)
@@ -186,6 +189,9 @@ adopt_one() {
   c=$(rb_ctr "$svc"); bak="$c-pre-adopt-$TS"
   docker inspect "$c" >/dev/null 2>&1 || die "$c does not exist: nothing to adopt (a fresh server uses setup-server.sh --steps up)"
   if [[ $(proj_of "$c") == "$RB_PROJECT" ]]; then log "$svc: $c already in project $RB_PROJECT, skipped"; return 0; fi
+  # a leftover container of this project/service (any name) would be RE-USED by compose instead of creating $c: refuse
+  local stale; stale=$(docker ps -a --filter "label=com.docker.compose.project=$RB_PROJECT" --filter "label=com.docker.compose.service=$svc" --format '{{.Names}}')
+  [[ -z $stale ]] || die "$svc: leftover container(s) of project $RB_PROJECT service $svc: $stale (inspect/remove them first; nothing was changed)"
   oldimg=$(img_of_ctr "$c"); want=$(want_image "$svc")
   [[ $oldimg == "$want" ]] || die "$svc: running image $(sid "$oldimg") != compose image $(sid "$want") (adopt never changes images; retag or deploy first)"
   oldsha=$(sha_of "$c" "$svc"); pol=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$c")
@@ -193,7 +199,7 @@ adopt_one() {
   (( $(avail_mb) >= MIN_AVAIL_MB )) || die "only $(avail_mb) MB available (< $MIN_AVAIL_MB); stop"
   log "== $svc ($c): project $(proj_of "$c") -> $RB_PROJECT, image $(sid "$oldimg"), app $(short "$oldsha"), mode $(is_swap "$svc" && echo swap || echo overlap)"
   if (( DRY )); then
-    rb_up --dry "$svc" | while read -r l; do log "  $l"; done
+    rb_up --dry --force-recreate "$svc" | while read -r l; do log "  $l"; done
     if is_swap "$svc"; then log "  DRY-RUN: partner $(partner_of "$svc") $(url_of "$(partner_of "$svc")") -> $(code "$(url_of "$(partner_of "$svc")")") (must be 200)"; fi
     return 0
   fi
@@ -207,7 +213,7 @@ adopt_one() {
     log "  rename running $c -> $bak (keeps serving under the alias)"
     docker rename "$c" "$bak"
   fi
-  rb_up "$svc" > "$LOGDIR/$svc.up.log" 2>&1 || rc=$?
+  rb_up --force-recreate "$svc" > "$LOGDIR/$svc.up.log" 2>&1 || rc=$?
   if (( rc == 2 )); then cat "$LOGDIR/$svc.up.log"; log "FATAL: db/redis changed during up"; exit 3; fi
   if (( rc != 0 )) || ! gate "$svc" "$c" "$oldsha"; then
     if (( rc != 0 )); then log "  up failed: $(tail -3 "$LOGDIR/$svc.up.log" | tr '\n' ' ')"; fi
@@ -237,19 +243,22 @@ restore_one() {
   [[ $(proj_of "$c") == "$RB_PROJECT" ]] || die "$svc: $c is not the adopted one (project $(proj_of "$c")); nothing to undo"
   if is_swap "$svc"; then [[ $(code "$(url_of "$(partner_of "$svc")")") == 200 ]] || die "$svc: partner not serving; refusing"; fi
   log "== restore $svc: $c (project $RB_PROJECT) -> $bak"
-  if (( DRY )); then log "  DRY-RUN would stop+rename $c -> $c-reverted-$TS and bring back $bak"; return 0; fi
+  if (( DRY )); then log "  DRY-RUN would remove the adopted $c (logs saved) and bring back $bak"; return 0; fi
+  docker logs --tail 200 "$c" > "$LOGDIR/$c.adopted.log" 2>&1 || true
   if is_swap "$svc"; then
-    docker stop -t 35 "$c" >/dev/null; docker rename "$c" "$c-reverted-$TS"
+    # host port: the adopted one must be gone before the old one can bind it (the partner serves meanwhile)
+    docker stop -t 35 "$c" >/dev/null; docker rm "$c" >/dev/null
     docker rename "$bak" "$c"; docker update --restart=unless-stopped "$c" >/dev/null; docker start "$c" >/dev/null
     wait_healthy "$c" "$GATE_TIMEOUT" || die "restored $c is not healthy"
   else
-    docker rename "$c" "$c-reverted-$TS"; docker rename "$bak" "$c"; docker update --restart=unless-stopped "$c" >/dev/null; docker start "$c" >/dev/null
-    wait_healthy "$c" "$GATE_TIMEOUT" || die "restored $c is not healthy (the adopted one still runs as $c-reverted-$TS)"
-    docker stop -t 35 "$c-reverted-$TS" >/dev/null
+    # alias only: bring the old one back first, then remove the adopted one (no gap)
+    docker rename "$c" "$c-reverting-$TS"; docker rename "$bak" "$c"; docker update --restart=unless-stopped "$c" >/dev/null; docker start "$c" >/dev/null
+    wait_healthy "$c" "$GATE_TIMEOUT" || die "restored $c is not healthy (the adopted one still runs as $c-reverting-$TS)"
+    docker stop -t 35 "$c-reverting-$TS" >/dev/null; docker rm "$c-reverting-$TS" >/dev/null
   fi
-  docker update --restart=no "$c-reverted-$TS" >/dev/null
   check_data
-  log "  restored $svc ($c, project $(proj_of "$c")); the adopted one is kept stopped as $c-reverted-$TS"
+  # the adopted container is REMOVED (not kept): a stopped container labelled project/service would be re-used by the next "up"
+  log "  restored $svc ($c, project $(proj_of "$c")); the adopted container was removed (logs: $LOGDIR/$c.adopted.log)"
 }
 
 log "adopt.sh mode=$MODE project=$RB_PROJECT layout=$RB_LAYOUT_FILE services=${SVCS[*]}$( ((DRY)) && echo ' (DRY RUN)') db/redis: $DATA_FP0"

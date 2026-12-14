@@ -273,17 +273,17 @@ REDIS_HOST_PORT=$REDIS_HOST_PORT
 EOF
 }
 if has layout; then
-  tmp=$(mktemp); write_layout > "$tmp"
-  if [[ -f $LAYOUT ]] && diff -q <(grep -v '^#' "$LAYOUT") <(grep -v '^#' "$tmp") >/dev/null; then log "unchanged: $LAYOUT"
+  NEWLAYOUT=$(write_layout)
+  if [[ -f $LAYOUT ]] && diff -q <(grep -v '^#' "$LAYOUT") <(grep -v '^#' <<<"$NEWLAYOUT") >/dev/null; then log "unchanged: $LAYOUT"
   else
     if [[ -f $LAYOUT ]]; then
-      diff <(grep -v '^#' "$LAYOUT") <(grep -v '^#' "$tmp") | sed 's/^/  /' >&2 || true
-      (( FORCE_LAYOUT )) || { rm -f "$tmp"; die "$LAYOUT differs (above); use --force-layout to replace it"; }
+      diff <(grep -v '^#' "$LAYOUT") <(grep -v '^#' <<<"$NEWLAYOUT") | sed 's/^/  /' >&2 || true
+      (( FORCE_LAYOUT )) || die "$LAYOUT differs (above); use --force-layout to replace it"
       run cp -p "$LAYOUT" "$LAYOUT.bak-$(date +%Y%m%d-%H%M%S)"
     fi
-    if (( DRY )); then log "DRY-RUN would write $LAYOUT:"; sed 's/^/  /' "$tmp"; else install -d -m 0700 "$STACK_DIR"; install -m 0644 "$tmp" "$LAYOUT"; log "wrote $LAYOUT"; fi
+    if (( DRY )); then log "DRY-RUN would write $LAYOUT:"; sed 's/^/  /' <<<"$NEWLAYOUT"
+    else install -d -m 0700 "$STACK_DIR"; printf '%s\n' "$NEWLAYOUT" > "$LAYOUT"; chmod 0644 "$LAYOUT"; log "wrote $LAYOUT"; fi
   fi
-  rm -f "$tmp"
 fi
 
 # the rest needs the layout + checkout
@@ -386,7 +386,7 @@ DOMAIN="${DOMAIN_ARG:-$(get_env DOMAIN "$ENV_FILE" 2>/dev/null || true)}"; EMAIL
 SERVER_NAME="$DOMAIN"; [[ "$DOMAIN" == www.* ]] || SERVER_NAME="$DOMAIN www.$DOMAIN"
 NG=$BACKEND_DIR/deploy/stack/nginx
 install_site() { # template
-  local tmp backup=""; tmp=$(mktemp)
+  local tmp backup=""; mkdir -p "$STACK_DIR/run"; tmp=$STACK_DIR/run/nginx-site.tmp
   sed -e "s|__SERVER_NAME__|$SERVER_NAME|g" -e "s|__CERT_NAME__|$DOMAIN|g" \
       -e "s|__API_PRIMARY__|127.0.0.1:$API_A_PORT|g" -e "s|__API_BACKUP__|127.0.0.1:$API_B_PORT|g" "$1" > "$tmp"
   if [[ -f "$SITE" ]]; then
