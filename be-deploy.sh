@@ -47,12 +47,11 @@
 #           all come from layout.env; compose = deploy/stack/docker-compose.yml of THIS repo; every "up" goes through
 #           stack-lib.sh rb_up (refuses if the app config could touch db/redis; checks db/redis id+StartedAt before/after).
 #   live    the legacy rb-slim layout: when $STACK_DIR/stageD.vars exists (default ~/cvotter-stack) it is sourced (project
-#           rb-slim, docker-compose.yml + docker-compose.stage-a.yml). Kept only as the rollback path until adoption.
-# Compose file: the repo's deploy/stack/docker-compose.yml (live layout: with $STACK_DIR/docker-compose.stage-a.yml on top, project
+#           rb-slim, deploy/stack/legacy/docker-compose.rb-slim.yml). Kept only as the rollback path until adoption.
+# Compose file: the repo's deploy/stack/docker-compose.yml (live layout: deploy/stack/legacy/docker-compose.rb-slim.yml, project
 # rb-slim; STACK_COMPOSE overrides the path). Pre-flight (the SAME in --dry-run): docker compose config must resolve every service to
 # the planned <build dir>/Dockerfile, the stage + helper files must exist in the tree; a failing check makes --dry-run exit 1.
 # Containers: be-api-a (:$API_A_PORT), be-api-b (:$API_B_PORT), be-renderer, be-office, fe-print.
-# NEVER run deploy/deploy.sh or any old update script (they start the systemd backend on :4000 and recreate db/frontends with old names).
 # Tags per image (resume-builder-{api,migrate,renderer,office,frontend-print}): latest, prev, rollback-1, rollback-2.
 # =============================================================================
 set -euo pipefail
@@ -79,6 +78,7 @@ if [[ -f "$RB_LAYOUT" ]]; then
   # shellcheck source=deploy/stack/stack-lib.sh
   . "$SCRIPT_DIR/deploy/stack/stack-lib.sh"
   rb_load_layout "$RB_LAYOUT" || exit 1
+  # shellcheck disable=SC2034  # read by stack-lib.sh (rb_load_layout)
   RB_COMPOSE_FILE=$SCRIPT_DIR/deploy/stack/docker-compose.yml   # this repo's compose (what is being deployed)
   rb_load_layout "$RB_LAYOUT" || exit 1
   [[ "$BACKEND_DIR" -ef "$BACKEND_REPO" ]] || echo "WARNING: layout BACKEND_DIR=$BACKEND_DIR is not this repo ($BACKEND_REPO)" >&2
@@ -92,8 +92,8 @@ else
     . "$STACK_DIR/stageD.vars"    # STACK_DIR ENV_FILE SERVICES_ENV FRONTEND_DIR DATA_DIR SIGN_DIR GEOIP_DIR (its compose array C is replaced below)
     STACK_COMPOSE=${STACK_COMPOSE:-$SCRIPT_DIR/deploy/stack/legacy/docker-compose.rb-slim.yml}
     [[ -f $STACK_COMPOSE ]] || { echo "ERROR: $STACK_COMPOSE not found" >&2; exit 1; }
-    # same project and overlay as stage-a.vars (legacy rb-slim compose: deploy/stack/legacy/, delete after adoption)
-    C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE" -f "$STACK_DIR/docker-compose.stage-a.yml")
+    # project rb-slim (the legacy compose names it, no db/redis in it; delete deploy/stack/legacy/ after adoption)
+    C=(docker compose -p rb-slim --project-directory "$STACK_DIR" --env-file "$ENV_FILE" --env-file "$SERVICES_ENV" -f "$STACK_COMPOSE")
   else
     echo "ERROR: no layout: neither $RB_LAYOUT (run deploy/stack/setup-server.sh) nor $STACK_DIR/stageD.vars (legacy)" >&2; exit 1
   fi

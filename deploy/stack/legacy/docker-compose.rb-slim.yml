@@ -1,29 +1,29 @@
 # =============================================================================
-# CVotter (resume-builder) - FULL STACK with the SLIM 3-service backend   [DRAFT 2026-12-13]
+# LEGACY (rollback path only, delete after adoption): the compose project "rb-slim" exactly as the live server runs it
+# today (2026-12-14): be-api-a, be-api-b, be-renderer, be-office, fe-print (+ the one-off "migrate" and the "canary"
+# renderer behind profiles). Used ONLY by be-deploy.sh's legacy "live" layout (see legacy/README.md).
 #
-#   host nginx :443 -> frontend A/B   127.0.0.1:3000/3001 (network_mode host, unchanged)
+# SAFETY (QA BUG-1912): this file has the project name rb-slim and NO postgres/redis, no frontends. Running it
+# without -p can never resolve to the project that owns the live database. The database network is the EXISTING
+# network of the db project (external): postgres/redis resolve by alias on it, the app never creates or starts them.
+# The public frontends fe-a/fe-b and the db belong to the other project (resume-builder) and are not defined here.
+# This file already contains what ~/cvotter-stack/docker-compose.stage-a.yml used to add on top: no overlay needed.
+#
+#   host nginx :443 -> frontend A/B   127.0.0.1:3000/3001 (not in this file)
 #                   -> api A / api-b  127.0.0.1:4000 / :4001 (published, loopback only)
-#   api  --(net render, internal)--> renderer:4100  (Chrome) --http--> frontend-print:3000/print/<id>
-#                                     frontend-print = private frontend built from frontend feat/slim-backend
-#                                     (>= 8ea5eca) with PRINT_ALLOW_HTTP_ORIGIN=1 (drops CSP
-#                                     upgrade-insecure-requests on /print/<id> ONLY); its /rb-api goes to
-#                                     api-pool:4000 (alias of api + api-b on the render net)
-#   FALLBACK (documented, not default): -f docker-compose.print-netns.yml = the old loopback design
-#                                     (frontend-print in renderer's netns + print-proxy, public frontend image)
-#   api  --(net office, internal)--> office:4200    (LibreOffice, read-only rootfs, no egress)
-#   api  --(net default)-----------> postgres:5432, redis:6379, internet (Gemini, SMTP, OAuth)
-#
-# Same project name / service names / volume names as today (resume-builder, pgdata, redisdata, frontend,
-# frontend-b), so nothing existing is migrated. postgres/redis keep their 127.0.0.1 ports for the old
-# systemd backend until it is retired. The network "default" IS today's resume-builder_default.
+#   api  --(net render, internal)--> renderer:4100 (Chrome) --http--> frontend-print:3000/print/<id>
+#                                     (frontend-print: private frontend build, PRINT_ALLOW_HTTP_ORIGIN=1; its /rb-api goes
+#                                      to api-pool:4000, an alias of api + api-b on the render net)
+#   FALLBACK (documented, not default): -f docker-compose.print-netns.yml = frontend-print in renderer's netns + print-proxy
+#   api  --(net office, internal)--> office:4200   (LibreOffice, read-only rootfs, no egress)
+#   api  --(net default = resume-builder_default, external)--> postgres:5432, redis:6379, internet (Gemini, SMTP, OAuth)
 #
 # Env files (both passed with --env-file, so values interpolate below; nothing is printed):
-#   ENV_FILE       app .env (current server: /home/ubuntu/resume-builder-backend/.env, unchanged)
-#   services.env   RENDERER_SECRET + OFFICE_SECRET (setup-server.sh generates it if missing)
-# RENDERER_URL / OFFICE_URL are set HERE (not in .env), so the old systemd backend never sees them.
-# Renderer and office get ONLY their own secret, never the app .env.
+#   ENV_FILE       app .env (current server: /home/ubuntu/resume-builder-backend/.env)
+#   services.env   RENDERER_SECRET + OFFICE_SECRET
+# RENDERER_URL / OFFICE_URL are set HERE (not in .env). Renderer and office get ONLY their own secret.
 # =============================================================================
-name: resume-builder
+name: rb-slim
 
 x-logging: &logging
   driver: json-file
@@ -32,103 +32,15 @@ x-logging: &logging
     max-file: "3"
 
 networks:
-  default: {}                 # resume-builder_default: postgres, redis, api (has egress)
+  default:                    # the EXISTING network of the db project: postgres/redis resolve by alias, api has egress
+    external: true
+    name: resume-builder_default
   render:
     internal: true            # api <-> renderer(+frontend-print). No egress.
   office:
     internal: true            # api <-> office. No egress.
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    command: [postgres, -c, shared_buffers=64MB, -c, max_connections=20, -c, work_mem=4MB,
-              -c, effective_cache_size=512MB, -c, maintenance_work_mem=32MB]
-    mem_limit: 256m
-    memswap_limit: 256m
-    cpus: 1.0
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-resume}
-      POSTGRES_DB: ${POSTGRES_DB:-resume_builder}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
-    ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-      start_period: 10s
-    logging: *logging
-
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
-    command: ["sh", "-c", "exec redis-server --appendonly yes --save 60 1000 --maxmemory 64mb --maxmemory-policy volatile-lru --requirepass \"$${REDIS_PASSWORD}\""]
-    mem_limit: 96m
-    memswap_limit: 96m
-    cpus: 0.5
-    ports:
-      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    logging: *logging
-
-  # ---------------- public frontends (unchanged from today) ----------------
-  frontend:
-    container_name: fe-a
-    build:
-      context: ${FRONTEND_DIR:-/home/ubuntu/resume-builder-frontend}
-      dockerfile: Dockerfile
-      args:
-        NEXT_PUBLIC_API_URL: http://127.0.0.1:${BACKEND_PORT:-4000}
-        NEXT_PUBLIC_SITE_URL: ${APP_URL}
-        NEXT_PUBLIC_GA_ID: ${NEXT_PUBLIC_GA_ID:-}
-        NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}
-        NEXT_PUBLIC_PDF_GUEST_COPY: ${NEXT_PUBLIC_PDF_GUEST_COPY:-}
-        GIT_SHA: ${FE_GIT_SHA:-}
-    image: resume-builder-frontend:${IMAGE_TAG:-latest}
-    restart: unless-stopped
-    mem_limit: 320m
-    memswap_limit: 320m
-    cpus: 1.0
-    init: false
-    network_mode: host
-    environment:
-      NODE_ENV: production
-      NODE_OPTIONS: --max-old-space-size=192
-      HOSTNAME: 127.0.0.1
-      PORT: ${FRONTEND_PORT:-3000}
-      # 127.0.0.1:4000 = api A (or the old systemd backend before stage D). Optional SSR failover:
-      # http://127.0.0.1:4090 (nginx loopback listener, A -> B).
-      API_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://127.0.0.1:4000}
-      API_URL: ${BACKEND_INTERNAL_URL:-http://127.0.0.1:4000}
-      NEXT_PUBLIC_SITE_URL: ${APP_URL:?APP_URL must be set}
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/robots.txt').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 40s
-    logging: *logging
-
-  frontend-b:
-    container_name: fe-b
-    extends:
-      service: frontend
-    build: !reset null
-    environment:
-      PORT: "3001"
-
   # ---------------- API A (127.0.0.1:4000) ----------------
   api:
     container_name: be-api-a
@@ -197,9 +109,6 @@ services:
       - ${SIGN_DIR:-/var/lib/rb-sign}:/var/lib/rb-sign
       - ${GEOIP_DIR:-/home/ubuntu/resume-builder-backend/data/geoip}:/app/data/geoip:ro
       - ${FRONTEND_DIR:-/home/ubuntu/resume-builder-frontend}/public:/srv/frontend-public:ro
-    depends_on:
-      postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
     logging: *logging
 
   # ---------------- API B (127.0.0.1:4001): warm standby / stage-A canary ----------------
@@ -238,8 +147,6 @@ services:
       RUN_MIGRATIONS: "true"
       RUN_SEED: ${RUN_SEED:-false}
       PRISMA_SYNC_SCHEMA: "false"   # never inherit the host .env value (true); migrate deploy only
-    depends_on:
-      postgres: { condition: service_healthy }
     logging: *logging
 
   # ---------------- renderer (Chrome) ----------------
@@ -370,7 +277,5 @@ services:
     logging: *logging
 
 volumes:
-  pgdata:
-  redisdata:
   rbpdf-a:
   rbpdf-b:
