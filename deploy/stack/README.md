@@ -86,6 +86,7 @@ After adoption nothing reads ~/cvotter-stack, ~/resume-builder-backend or ~/resu
 - Rollback: `be-deploy.sh --rollback [--to TAG] all` / `fe-deploy.sh --rollback` (keep-rollback-* tags, e.g. keep-rollback-pre-cutover-20261214).
 - Rollback always means the keep-rollback-* image tags (plus :prev) via `be-deploy.sh --rollback` / `fe-deploy.sh --rollback`; it is NOT the old rb-slim compose (removed with deploy/stack/legacy/).
 - --no-cleanup skips the post-deploy image cleanup and buildx prune (tests on a shared host).
+- GeoIP: <base>/backend/scripts/update-geoip.sh refreshes GEOIP_DIR (from layout.env) atomically; no restart needed. Optional monthly cron: run it with --print-cron (nothing is installed). See the backend README.
 
 be-deploy.sh builds api+migrate at BE_REF (checked-out branch), renderer/office at the sha their running container reports and frontend-print at the sha fe-print reports, unless --renderer-ref/--office-ref/--print-ref/--follow-ref. The Dockerfile is always the repo's own. Neither script pulls: run git pull first.
 

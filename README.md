@@ -241,9 +241,24 @@ are never trusted). This also gives the login rate limiter the real client IP.
 `maxmind` package. No external call is made per request.
 
 ```bash
-npm run geoip:update            # downloads data/geoip/dbip-city-lite.mmdb (~120 MB, git-ignored)
-# monthly refresh (cron):  0 4 3 * *  cd /home/ubuntu/resume-builder-backend && npm run geoip:update
+npm run geoip:update            # local dev: downloads data/geoip/dbip-city-lite.mmdb (~120 MB, git-ignored)
+
+# server (stack layout): the target is GEOIP_DIR from <base>/stack/layout.env (live: ~/cvotter-prod/data/geoip),
+# the dir the api containers bind-mount read-only at /app/data/geoip. RB_LAYOUT=/path/layout.env overrides it.
+~/cvotter-prod/backend/scripts/update-geoip.sh --print-target   # where it would write
+~/cvotter-prod/backend/scripts/update-geoip.sh --dry-run        # show target + URLs, download nothing
+~/cvotter-prod/backend/scripts/update-geoip.sh                  # download, validate, atomic swap (old file kept as .prev)
+
+# OPTIONAL monthly refresh. Nothing is scheduled by default; print the line and add it yourself with crontab -e:
+~/cvotter-prod/backend/scripts/update-geoip.sh --print-cron
+#   15 4 3 * * RB_LAYOUT=/home/ubuntu/cvotter-prod/stack/layout.env timeout 900 bash /home/ubuntu/cvotter-prod/backend/scripts/update-geoip.sh >>/home/ubuntu/cvotter-prod/data/geoip/update-geoip.log 2>&1
 ```
+
+The script downloads to a temp file in the target dir, checks it (size, MaxMind metadata, City database type) and only
+then renames it over the old file, so a failed or bad download never touches the current database. No restart is needed:
+the api reads the whole file into memory on the first lookup and drops it after `GEOIP_IDLE_MS` without lookups, so the
+next lookup after that uses the new file (restarting api A/B picks it up at once). Target order: FILE argument, then
+layout.env GEOIP_DIR, then `GEOIP_DB_PATH`, then `data/geoip/` in the repo.
 
 | Env | Default | Meaning |
 | --- | --- | --- |

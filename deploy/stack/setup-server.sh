@@ -349,8 +349,8 @@ if has geoip; then
     run mkdir -p "$GEOIP_DIR"; run cp -p "$GEOIP_SRC" "$GEOIP_DIR/dbip-city-lite.mmdb"
   else
     log "downloading the GeoIP database (DB-IP lite)"
-    if run bash "$BACKEND_DIR/scripts/update-geoip.sh" && [[ -s $BACKEND_DIR/data/geoip/dbip-city-lite.mmdb ]]; then
-      run cp -p "$BACKEND_DIR/data/geoip/dbip-city-lite.mmdb" "$GEOIP_DIR/"
+    # straight into GEOIP_DIR (the dir the api mounts at /app/data/geoip); the script swaps the file atomically
+    if run timeout 900 bash "$BACKEND_DIR/scripts/update-geoip.sh" "$GEOIP_DIR/dbip-city-lite.mmdb"; then :
     else warn "geoip download failed; login geolocation stays empty"; fi
   fi
 fi
