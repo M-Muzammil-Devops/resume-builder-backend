@@ -46,6 +46,19 @@ COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
  && rm -rf node_modules/@img/sharp-wasm32 node_modules/@img/sharp-libvips-linuxmusl* node_modules/@img/sharp-linuxmusl*
 COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
+# Slim (2026-12-14): drop what no runtime entrypoint (api, renderer, office) ever loads.
+#  - the prisma CLI and its tree + typescript: optional peers of @prisma/client that npm installs anyway (~120 MB);
+#    only the migrate target needs the CLI, it gets it back from the deps stage.
+#  - @prisma/client wasm engines/compilers for other databases (the client uses the native library engine).
+#  - source maps, TypeScript declarations, markdown docs (node runs without --enable-source-maps).
+RUN cd node_modules \
+ && rm -rf prisma typescript effect fast-check pure-rand jiti c12 chokidar readdirp citty confbox consola deepmerge-ts defu \
+      destr empathic exsolve giget node-fetch-native nypm ohash pathe perfect-debounce pkg-types rc9 tinyexec @standard-schema \
+      @prisma/config @prisma/debug @prisma/engines @prisma/engines-version @prisma/fetch-engine @prisma/get-platform \
+      .bin/prisma .bin/tsc .bin/tsserver \
+ && for db in cockroachdb mysql sqlserver sqlite; do rm -f @prisma/client/runtime/query_engine_bg.$db.* @prisma/client/runtime/query_compiler_bg.$db.*; done \
+ && find . -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -iname '*.md' \) -delete \
+ && test -f @prisma/client/runtime/library.js && test -f .prisma/client/libquery_engine-debian-openssl-3.0.x.so.node
 
 # Office runner imports only fastify + dotenv (services/office -> services/common, lib/pdfServer, lib/serviceClient).
 FROM prod-modules AS modules-office
@@ -88,11 +101,30 @@ ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/index.js"]
 
 # =============================================================================
-# target: migrate (one-off; keeps the prisma CLI and tsx OUT of the api image)
+# target: migrate (one-off). Slim 2026-12-14: built ON TOP OF the api image, so it shares every api layer and only
+# adds the prisma CLI (+ schema engine), tsx for the first-run seed, the prisma folder and the TS sources the seed imports.
+# Same entrypoint/command/user as before: prisma migrate deploy (+ db push / seed via deploy/docker/backend-entrypoint.sh).
 # =============================================================================
-FROM build AS migrate
+FROM deps AS migrate-modules
+RUN mkdir -p /out && cd node_modules \
+ && cp -a --parents prisma @prisma/config @prisma/debug @prisma/engines @prisma/engines-version @prisma/fetch-engine \
+      @prisma/get-platform @standard-schema effect fast-check pure-rand jiti c12 chokidar readdirp citty confbox consola \
+      deepmerge-ts defu destr empathic exsolve giget node-fetch-native nypm ohash pathe perfect-debounce pkg-types rc9 tinyexec \
+      tsx esbuild @esbuild/linux-x64 .bin/prisma .bin/tsx /out/ \
+ || { echo "migrate-modules: a package moved (check npm ls prisma tsx)"; exit 1; }
+
+FROM api AS migrate
+USER root
+COPY --from=migrate-modules --chown=1000:1000 /out/ ./node_modules/
+COPY --chown=1000:1000 tsconfig.json ./
+COPY --chown=1000:1000 prisma ./prisma
+COPY --chown=1000:1000 src ./src
 COPY deploy/docker/backend-entrypoint.sh /usr/local/bin/backend-entrypoint.sh
-RUN sed -i 's/\r$//' /usr/local/bin/backend-entrypoint.sh && chmod 0755 /usr/local/bin/backend-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/backend-entrypoint.sh && chmod 0755 /usr/local/bin/backend-entrypoint.sh \
+ && ./node_modules/.bin/prisma --version >/dev/null && ./node_modules/.bin/tsx --version >/dev/null
+# the api defaults that do not belong to a one-off migration
+ENV NODE_OPTIONS= PRISMA_SYNC_SCHEMA=
+HEALTHCHECK NONE
 USER node
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/backend-entrypoint.sh"]
 # RUN_MIGRATIONS=true (default), PRISMA_SYNC_SCHEMA / RUN_SEED from the environment; then "true" exits.
